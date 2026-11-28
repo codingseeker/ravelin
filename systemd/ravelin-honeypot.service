@@ -1,0 +1,23 @@
+[Unit]
+Description=ravelin standalone honeypot (wrapper: /opt/ravelin/bin/ravelin-honeypot)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+ExecStart=/opt/ravelin/bin/ravelin-honeypot --ports 2222 --log /var/log/ravelin/honeypot.jsonl
+Restart=on-failure
+RestartSec=2
+CapabilityBoundingSet=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+LogsDirectory=ravelin
+ReadWritePaths=/var/log/ravelin
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

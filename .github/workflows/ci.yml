@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  debian:
+    name: Debian and Ubuntu
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum', 'go.mod') }}
+          restore-keys: |
+            ${{ runner.os }}-go-
+      - name: Dry-run Debian setup
+        run: ./scripts/setup-debian.sh --dry-run
+      - name: Install Debian dependencies
+        run: ./scripts/setup-debian.sh
+      - name: Check shell syntax
+        run: bash -n scripts/*.sh
+      - name: Build all
+        run: make all
+      - name: Go vet
+        run: go vet ./...
+      - name: Import nftables (advisory)
+        continue-on-error: true
+        run: python3 -c "import nftables"
+
+  fedora:
+    name: Fedora
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    timeout-minutes: 30
+    steps:
+      - name: Install checkout and cache tools
+        run: dnf install -y git tar gzip zstd
+      - uses: actions/checkout@v4
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: |
+            /root/go/pkg/mod
+            /root/.cache/go-build
+          key: ${{ runner.os }}-fedora-go-${{ hashFiles('**/go.sum', 'go.mod') }}
+          restore-keys: |
+            ${{ runner.os }}-fedora-go-
+      - name: Dry-run Fedora setup
+        run: ./scripts/setup-fedora.sh --dry-run
+      - name: Install Fedora dependencies
+        run: ./scripts/setup-fedora.sh
+      - name: Check shell syntax
+        run: bash -n scripts/*.sh
+      - name: Build all
+        run: make all
+      - name: Go vet
+        run: go vet ./...
+      - name: Import nftables (advisory)
+        continue-on-error: true
+        run: python3 -c "import nftables"

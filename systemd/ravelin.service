@@ -1,0 +1,24 @@
+[Unit]
+Description=ravelin firewall supervisor
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/ravelin/bin/ravelin-daemon --config /etc/ravelin/policy.yaml
+Restart=on-failure
+RestartSec=2
+User=root
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+RuntimeDirectory=ravelin
+LogsDirectory=ravelin
+ReadWritePaths=/run/ravelin /var/log/ravelin
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

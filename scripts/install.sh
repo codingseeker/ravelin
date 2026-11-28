@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DRY_RUN=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --dry-run)
+            DRY_RUN=1
+            ;;
+        -h|--help)
+            printf 'usage: %s [--dry-run]\n' "$0"
+            exit 0
+            ;;
+        *)
+            printf 'error: unknown argument: %s\n' "$arg" >&2
+            exit 2
+            ;;
+    esac
+done
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+run() {
+    if (( DRY_RUN )); then
+        printf '%q ' "$@"
+        printf '\n'
+    else
+        "$@"
+    fi
+}
+
+die() {
+    printf 'error: %s\n' "$*" >&2
+    exit 1
+}
+
+if (( EUID != 0 && ! DRY_RUN )); then
+    die "install.sh must run as root; try: sudo $0"
+fi
+
+for binary in bin/ravelin-daemon bin/ravelin-engine; do
+    if [[ ! -f "$ROOT/$binary" ]]; then
+        if (( DRY_RUN )); then
+            printf 'warning: %s is missing; run make all before installing\n' "$ROOT/$binary" >&2
+        else
+            die "$ROOT/$binary is missing; run make all first"
+        fi
+    fi
+done
+
+run install -d -m 0755 /opt/ravelin /opt/ravelin/bin /opt/ravelin/python
+run install -d -m 0755 /etc/ravelin /run/ravelin /var/log/ravelin
+run install -m 0755 "$ROOT/bin/ravelin-daemon" /opt/ravelin/bin/ravelin-daemon
+run install -m 0755 "$ROOT/bin/ravelin-engine" /opt/ravelin/bin/ravelin-engine
+
+for module in "$ROOT"/python/*.py; do
+    run install -m 0644 "$module" /opt/ravelin/python/
+done
+
+if [[ -e /etc/ravelin/policy.yaml ]]; then
+    printf 'keeping existing /etc/ravelin/policy.yaml\n'
+else
+    run install -m 0644 "$ROOT/policy.yaml" /etc/ravelin/policy.yaml
+fi
+
+if (( DRY_RUN )); then
+    printf 'cat > /opt/ravelin/bin/ravelin-honeypot <<%s\n' "'EOF'"
+    printf '%s\n' '#!/usr/bin/env bash' 'exec python3 /opt/ravelin/python/honeypot.py "$@"' 'EOF'
+    printf 'chmod 0755 /opt/ravelin/bin/ravelin-honeypot\n'
+else
+    cat > /opt/ravelin/bin/ravelin-honeypot <<'EOF'
+#!/usr/bin/env bash
+exec python3 /opt/ravelin/python/honeypot.py "$@"
+EOF
+    chmod 0755 /opt/ravelin/bin/ravelin-honeypot
+fi
+
+run install -m 0644 "$ROOT/systemd/ravelin.service" /etc/systemd/system/ravelin.service
+run install -m 0644 "$ROOT/systemd/ravelin-honeypot.service" /etc/systemd/system/ravelin-honeypot.service
+run systemctl daemon-reload
+
+printf '\nNext steps:\n'
+printf '  sudo systemctl enable --now ravelin\n'
+printf '  sudo systemctl enable --now ravelin-honeypot\n'
+printf '  enable ravelin-honeypot only if the supervisor-managed honeypot is disabled\n'

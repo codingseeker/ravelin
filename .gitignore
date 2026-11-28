@@ -1,0 +1,9 @@
+/bin
+/target
+*.o
+*.so
+__pycache__
+*.pyc
+.venv
+/run
+*.log

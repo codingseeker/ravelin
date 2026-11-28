@@ -1,0 +1,12 @@
+version: 1
+default_policy: drop
+allow_inbound_tcp: [22, 80, 443]
+allow_inbound_udp: []
+allow_icmp: true
+nfqueue:
+  enabled: false
+  queue_num: 100
+honeypot:
+  enabled: true
+  ports: [2222]
+  log_path: /var/log/ravelin/honeypot.jsonl
