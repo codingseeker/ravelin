@@ -190,6 +190,77 @@ if (( children_running == 0 )); then
 fi
 pass "engine and honeypot running"
 
+probe1="$(curl -sf --max-time 2 "$API/health" || true)"
+ok1="$(jq -r '.ok // false' <<< "${probe1:-null}")"
+kt1="$(jq -r '.kernel_table // "missing"' <<< "${probe1:-null}")"
+
+nft delete table inet ravelin 2>/dev/null || true
+
+probe2="$(curl -sf --max-time 2 "$API/health" || true)"
+ok2="$(jq -r 'if .ok == null then true else .ok end' <<< "${probe2:-null}")"
+kt2="$(jq -r '.kernel_table // "present"' <<< "${probe2:-null}")"
+
+python3 "$PY_APPLY" --policy "$POLICY" >/dev/null 2>&1 || true
+
+probe3="$(curl -sf --max-time 2 "$API/health" || true)"
+ok3="$(jq -r '.ok // false' <<< "${probe3:-null}")"
+kt3="$(jq -r '.kernel_table // "missing"' <<< "${probe3:-null}")"
+
+if [[ "$ok1" == "true"  && "$kt1" == "present"  \
+   && "$ok2" == "false" && "$kt2" == "missing"  \
+   && "$ok3" == "true"  && "$kt3" == "present" ]]; then
+    pass "health reflects kernel table presence"
+else
+    fail "health reflects kernel table presence" \
+         "step1 ok=$ok1 kt=$kt1 | step2 ok=$ok2 kt=$kt2 | step3 ok=$ok3 kt=$kt3"
+fi
+
+idem_policy="/tmp/ravelin-policy-$$.yaml"
+rm -f /run/ravelin/.last-applied-fingerprint
+
+if run1_out="$(python3 "$PY_APPLY" --policy "$POLICY" 2>&1 >/dev/null)"; then
+    run1_rc=0
+else
+    run1_rc=$?
+fi
+if run2_out="$(python3 "$PY_APPLY" --policy "$POLICY" 2>&1 >/dev/null)"; then
+    run2_rc=0
+else
+    run2_rc=$?
+fi
+
+sed 's/^allow_inbound_tcp: .*/allow_inbound_tcp: [22, 80, 443, 2222]/' "$POLICY" > "$idem_policy"
+if run3_out="$(python3 "$PY_APPLY" --policy "$idem_policy" 2>&1 >/dev/null)"; then
+    run3_rc=0
+else
+    run3_rc=$?
+fi
+if run4_out="$(python3 "$PY_APPLY" --policy "$POLICY" 2>&1 >/dev/null)"; then
+    run4_rc=0
+else
+    run4_rc=$?
+fi
+if run5_out="$(python3 "$PY_APPLY" --policy "$POLICY" 2>&1 >/dev/null)"; then
+    run5_rc=0
+else
+    run5_rc=$?
+fi
+
+rm -f "$idem_policy"
+python3 "$PY_APPLY" --policy "$POLICY" >/dev/null 2>&1 || true
+
+if (( run1_rc == 0 && run2_rc == 0 && run3_rc == 0 && run4_rc == 0 && run5_rc == 0 )) \
+   && grep -q '"status":"ok"' <<< "$run1_out" \
+   && grep -q '"status":"skipped"' <<< "$run2_out" \
+   && grep -q '"status":"ok"' <<< "$run3_out" \
+   && grep -q '"status":"ok"' <<< "$run4_out" \
+   && grep -q '"status":"skipped"' <<< "$run5_out"; then
+    pass "apply_rules skips unchanged target"
+else
+    fail "apply_rules skips unchanged target" \
+         "rc=$run1_rc/$run2_rc/$run3_rc/$run4_rc/$run5_rc | run1=$run1_out | run2=$run2_out | run3=$run3_out | run4=$run4_out | run5=$run5_out"
+fi
+
 if ! honeypot_port="$(python3 -c '
 import sys
 import yaml

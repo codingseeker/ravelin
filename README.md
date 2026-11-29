@@ -106,6 +106,29 @@ sudo systemctl restart ravelin
 curl -fsS http://127.0.0.1:9191/health | jq
 ```
 
+## HTTP API
+
+The supervisor listens on `127.0.0.1:9191` only. Requests whose `Host`
+header is not `127.0.0.1:9191` or `localhost:9191` are rejected with HTTP
+400.
+
+`GET /health` reports the supervised children and the kernel firewall
+table:
+
+```json
+{
+  "ok": true,
+  "kernel_table": "present",
+  "engine":   {"running": true,  "pid": 1234, "restarts": 0, "last_exit": null},
+  "honeypot": {"running": true,  "pid": 1235, "restarts": 0, "last_exit": null}
+}
+```
+
+`kernel_table` is `present` when `nft list table inet ravelin` exits 0
+within a three-second timeout, and `missing` otherwise, including timeouts
+and permission errors. `ok` is `true` only when `kernel_table` is `present`
+and both the engine and the honeypot report running.
+
 ## Configuration
 
 The single source of truth for allow-rules is `/etc/ravelin/policy.yaml`.
@@ -203,6 +226,27 @@ rules therefore remain the enforcement point at all times. Engine death
 fails open at the inspection layer, not at the firewall layer, and the
 supervisor's restart loop is a recovery mechanism rather than a security
 boundary.
+
+`GET /health` reflects the kernel table, not just child process state. If
+`table inet ravelin` is deleted out-of-band or was never applied, `ok` is
+false and `kernel_table` is `missing` even while both supervised children
+are running.
+
+### Idempotent applies
+
+`apply_rules.py` compares the target derived from `policy.yaml` against
+the kernel and the cached fingerprint. When the table exists, the
+fingerprint matches, and `rules.json` already contains the target, the
+script skips flush and apply entirely and logs a `skipped` event. A
+policy change, a missing table, or a missing or stale cache forces a real
+apply. The fingerprint covers the validated policy and the canonical
+ruleset dict, so a policy edit invalidates the cache even when the
+rendered nft text is unchanged.
+
+The cache lives in `/run/ravelin/` as `.last-applied-fingerprint`. That
+directory is tmpfs and is cleared on reboot, so the first boot after
+power-on always applies. A failed apply never updates the cache, which
+forces the next run to apply again instead of trusting stale state.
 
 ## Roadmap
 
