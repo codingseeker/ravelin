@@ -2,12 +2,14 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const ListenAddress = "127.0.0.1:9191"
@@ -20,9 +22,10 @@ type State struct {
 }
 
 type Health struct {
-	OK       bool  `json:"ok"`
-	Engine   State `json:"engine"`
-	Honeypot State `json:"honeypot"`
+	OK          bool   `json:"ok"`
+	KernelTable string `json:"kernel_table"`
+	Engine      State  `json:"engine"`
+	Honeypot    State  `json:"honeypot"`
 }
 
 type Supervisor interface {
@@ -80,12 +83,21 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	kernelTable := "missing"
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	if err := exec.CommandContext(ctx, "nft", "list", "table", "inet", "ravelin").Run(); err == nil {
+		kernelTable = "present"
+	}
+	engine := s.supervisor.EngineState()
+	honeypot := s.supervisor.HoneypotState()
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(Health{
-		OK:       true,
-		Engine:   s.supervisor.EngineState(),
-		Honeypot: s.supervisor.HoneypotState(),
+		OK:          kernelTable == "present" && engine.Running && honeypot.Running,
+		KernelTable: kernelTable,
+		Engine:      engine,
+		Honeypot:    honeypot,
 	})
 }
 
