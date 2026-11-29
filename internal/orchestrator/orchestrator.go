@@ -11,19 +11,25 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/blank04/ravelin/internal/api"
+	"github.com/codingseeker/ravelin/internal/api"
 	"github.com/fsnotify/fsnotify"
 )
 
 const (
-	runtimeDir = "/run/ravelin"
-	rulesFile  = "rules.json"
+	runtimeDir             = "/run/ravelin"
+	rulesFile              = "rules.json"
+	autoblockFile          = "autoblock.json"
+	autoblockApplyInterval = 10 * time.Second
 )
 
 type policyConfig struct {
-	HoneypotEnabled bool
-	HoneypotPorts   []int
-	HoneypotLog     string
+	HoneypotEnabled  bool
+	HoneypotPorts    []int
+	HoneypotLog      string
+	AutoblockEnabled bool
+	AutoblockTTL     int
+	AutoblockMax     int
+	AutoblockDryRun  bool
 }
 
 type Managed struct {
@@ -41,15 +47,17 @@ type Managed struct {
 }
 
 type Manager struct {
-	config     string
-	enginePath string
-	pythonPath string
-	policy     policyConfig
-	engine     *Managed
-	honeypot   *Managed
-	watcher    *fsnotify.Watcher
-	stopCh     chan struct{}
-	stopOnce   sync.Once
+	config      string
+	enginePath  string
+	pythonPath  string
+	policy      policyConfig
+	engine      *Managed
+	honeypot    *Managed
+	autoblock   *Managed
+	watcher     *fsnotify.Watcher
+	stopCh      chan struct{}
+	stopOnce    sync.Once
+	autoblockCh chan struct{}
 }
 
 func loadPolicy(path string) (policyConfig, error) {
@@ -60,6 +68,8 @@ func loadPolicy(path string) (policyConfig, error) {
 	result := policyConfig{
 		HoneypotPorts: []int{2222},
 		HoneypotLog:   "/var/log/ravelin/honeypot.jsonl",
+		AutoblockTTL:  3600,
+		AutoblockMax:  10000,
 	}
 	section := ""
 	for _, raw := range strings.Split(string(data), "\n") {
@@ -76,6 +86,23 @@ func loadPolicy(path string) (policyConfig, error) {
 		indented := len(raw) > 0 && (raw[0] == ' ' || raw[0] == '\t')
 		if !indented {
 			section = key
+			continue
+		}
+		if section == "autoblock" {
+			switch key {
+			case "enabled":
+				result.AutoblockEnabled = value == "true"
+			case "ttl_seconds":
+				if ttl, err := strconv.Atoi(value); err == nil && ttl > 0 {
+					result.AutoblockTTL = ttl
+				}
+			case "max_entries":
+				if maxEntries, err := strconv.Atoi(value); err == nil && maxEntries > 0 {
+					result.AutoblockMax = maxEntries
+				}
+			case "dry_run":
+				result.AutoblockDryRun = value == "true"
+			}
 			continue
 		}
 		if section != "honeypot" {
@@ -347,11 +374,12 @@ func New(config string, enginePath string, pythonPath string) (*Manager, error) 
 		return nil, err
 	}
 	manager := &Manager{
-		config:     config,
-		enginePath: enginePath,
-		pythonPath: pythonPath,
-		policy:     policy,
-		stopCh:     make(chan struct{}),
+		config:      config,
+		enginePath:  enginePath,
+		pythonPath:  pythonPath,
+		policy:      policy,
+		stopCh:      make(chan struct{}),
+		autoblockCh: make(chan struct{}, 1),
 	}
 	manager.engine = newManaged("engine", func() (*exec.Cmd, error) {
 		cmd := exec.Command(enginePath)
@@ -370,6 +398,23 @@ func New(config string, enginePath string, pythonPath string) (*Manager, error) 
 		cmd.Stderr = os.Stderr
 		return cmd, nil
 	})
+	manager.autoblock = newManaged("autoblock", func() (*exec.Cmd, error) {
+		args := []string{
+			filepath.Join(pythonPath, "autoblock.py"),
+			"--log", policy.HoneypotLog,
+			"--out", filepath.Join(runtimeDir, autoblockFile),
+			"--ttl", strconv.Itoa(policy.AutoblockTTL),
+			"--max", strconv.Itoa(policy.AutoblockMax),
+			"--autoblock-log", "/var/log/ravelin/autoblock.jsonl",
+		}
+		if policy.AutoblockDryRun {
+			args = append(args, "--dry-run")
+		}
+		cmd := exec.Command("python3", args...)
+		cmd.Stdout = os.Stderr
+		cmd.Stderr = os.Stderr
+		return cmd, nil
+	})
 	return manager, nil
 }
 
@@ -382,6 +427,16 @@ func (m *Manager) Start() error {
 			m.engine.Stop()
 			return err
 		}
+	}
+	if m.policy.AutoblockEnabled {
+		if err := m.autoblock.Start(); err != nil {
+			m.engine.Stop()
+			if m.policy.HoneypotEnabled {
+				m.honeypot.Stop()
+			}
+			return err
+		}
+		m.startAutoblockApply()
 	}
 	if err := m.startWatcher(); err != nil {
 		m.Stop()
@@ -407,7 +462,15 @@ func (m *Manager) startWatcher() error {
 				if !ok {
 					return
 				}
-				if filepath.Base(event.Name) != rulesFile {
+				name := filepath.Base(event.Name)
+				if name == autoblockFile {
+					if m.policy.AutoblockEnabled &&
+						event.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename) != 0 {
+						m.requestAutoblockApply()
+					}
+					continue
+				}
+				if name != rulesFile {
 					continue
 				}
 				if event.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename) == 0 {
@@ -426,6 +489,44 @@ func (m *Manager) startWatcher() error {
 	return nil
 }
 
+func (m *Manager) requestAutoblockApply() {
+	select {
+	case m.autoblockCh <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) startAutoblockApply() {
+	go func() {
+		var last time.Time
+		for {
+			select {
+			case <-m.stopCh:
+				return
+			case <-m.autoblockCh:
+				if wait := autoblockApplyInterval - time.Since(last); wait > 0 {
+					select {
+					case <-m.stopCh:
+						return
+					case <-time.After(wait):
+					}
+				}
+				last = time.Now()
+				cmd := exec.Command(
+					"python3",
+					filepath.Join(m.pythonPath, "apply_rules.py"),
+					"--policy", m.config,
+				)
+				cmd.Stdout = os.Stderr
+				cmd.Stderr = os.Stderr
+				if err := cmd.Run(); err != nil {
+					fmt.Fprintf(os.Stderr, "autoblock apply failed: %v\n", err)
+				}
+			}
+		}
+	}()
+}
+
 func (m *Manager) Stop() {
 	m.stopOnce.Do(func() { close(m.stopCh) })
 	if m.watcher != nil {
@@ -434,6 +535,9 @@ func (m *Manager) Stop() {
 	m.engine.Stop()
 	if m.policy.HoneypotEnabled {
 		m.honeypot.Stop()
+	}
+	if m.policy.AutoblockEnabled {
+		m.autoblock.Stop()
 	}
 }
 
@@ -446,6 +550,13 @@ func (m *Manager) HoneypotState() api.State {
 		return api.State{}
 	}
 	return m.honeypot.State()
+}
+
+func (m *Manager) AutoblockState() api.State {
+	if !m.policy.AutoblockEnabled {
+		return api.State{}
+	}
+	return m.autoblock.State()
 }
 
 func (m *Manager) RestartHoneypot() error {
