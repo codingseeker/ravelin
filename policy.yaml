@@ -3,6 +3,7 @@ default_policy: drop
 allow_inbound_tcp: [22, 80, 443]
 allow_inbound_udp: []
 allow_icmp: true
+inline_drop: []
 nfqueue:
   enabled: false
   queue_num: 100
@@ -10,3 +11,8 @@ honeypot:
   enabled: true
   ports: [2222]
   log_path: /var/log/ravelin/honeypot.jsonl
+autoblock:
+  enabled: false
+  ttl_seconds: 3600
+  max_entries: 10000
+  dry_run: false
