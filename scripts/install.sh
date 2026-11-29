@@ -78,6 +78,7 @@ fi
 
 run install -m 0644 "$ROOT/systemd/ravelin.service" /etc/systemd/system/ravelin.service
 run install -m 0644 "$ROOT/systemd/ravelin-honeypot.service" /etc/systemd/system/ravelin-honeypot.service
+run install -m 0644 "$ROOT/systemd/ravelin.logrotate" /etc/logrotate.d/ravelin
 run systemctl daemon-reload
 
 printf '\nNext steps:\n'
