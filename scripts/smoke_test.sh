@@ -105,6 +105,8 @@ cleanup() {
             kill -9 "$child" 2>/dev/null || true
         done
     fi
+    pkill -9 -f 'ravelin-daemon' 2>/dev/null || true
+    pkill -9 -f 'honeypot.py'     2>/dev/null || true
     nft delete table inet ravelin 2>/dev/null || true
     if (( daemon_started )); then
         rm -f "$HONEYPOT_LOG"
@@ -229,7 +231,7 @@ else
     run2_rc=$?
 fi
 
-sed 's/^allow_inbound_tcp: .*/allow_inbound_tcp: [22, 80, 443, 2222]/' "$POLICY" > "$idem_policy"
+sed 's/ports: \[2222\]/ports: [2223]/' "$POLICY" > "$idem_policy"
 if run3_out="$(python3 "$PY_APPLY" --policy "$idem_policy" 2>&1 >/dev/null)"; then
     run3_rc=0
 else
