@@ -18,7 +18,7 @@ import (
 const (
 	runtimeDir             = "/run/ravelin"
 	rulesFile              = "rules.json"
-	autoblockFile          = "autoblock.json"
+	autoblockFile          = "denylist.json"
 	autoblockApplyInterval = 10 * time.Second
 )
 
@@ -372,6 +372,13 @@ func New(config string, enginePath string, pythonPath string) (*Manager, error) 
 	policy, err := loadPolicy(config)
 	if err != nil {
 		return nil, err
+	}
+	if policy.AutoblockEnabled {
+		script := filepath.Join(pythonPath, "autoblock.py")
+		if _, err := os.Stat(script); err != nil {
+			return nil, fmt.Errorf(
+				"autoblock is enabled but %s is unavailable: %w", script, err)
+		}
 	}
 	manager := &Manager{
 		config:      config,

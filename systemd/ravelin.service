@@ -5,6 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+ExecStartPre=/usr/bin/python3 /opt/ravelin/python/apply_rules.py --policy /etc/ravelin/policy.yaml
 ExecStart=/opt/ravelin/bin/ravelin-daemon --config /etc/ravelin/policy.yaml
 Restart=on-failure
 RestartSec=2

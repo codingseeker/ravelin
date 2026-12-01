@@ -14,7 +14,7 @@ TABLE_NAME = "ravelin"
 DEFAULT_POLICY = "/etc/ravelin/policy.yaml"
 DEFAULT_OUTPUT = "/run/ravelin/rules.json"
 FINGERPRINT_PATH = "/run/ravelin/.last-applied-fingerprint"
-AUTOBLOCK_PATH = "/run/ravelin/autoblock.json"
+AUTOBLOCK_PATH = "/run/ravelin/denylist.json"
 MAX_AUTOBLOCK_IPS = 500
 
 NFTABLES_HINT = (
@@ -285,24 +285,20 @@ def build_ruleset(policy):
             }},
             {"accept": None},
         ]))
-        commands.append(_add_rule("input", [
-            {"match": {
-                "op": "==",
-                "left": {"payload": {"protocol": "ip6", "field": "nexthdr"}},
-                "right": 58,
-            }},
-            {"match": {
-                "op": "in",
-                "left": {"payload": {"protocol": "icmpv6", "field": "type"}},
-                "right": {"set": [
-                    "nd-router-solicit",
-                    "nd-router-advert",
-                    "nd-neighbor-solicit",
-                    "nd-neighbor-advert",
-                ]},
-            }},
-            {"accept": None},
-        ]))
+
+    commands.append(_add_rule("input", [
+        {"match": {
+            "op": "==",
+            "left": {"payload": {"protocol": "ip6", "field": "nexthdr"}},
+            "right": 17,
+        }},
+        {"match": {
+            "op": "in",
+            "left": {"payload": {"protocol": "udp", "field": "dport"}},
+            "right": {"set": [546, 547]},
+        }},
+        {"accept": None},
+    ]))
 
     ipv4_drop = [
         item for item in denylist
