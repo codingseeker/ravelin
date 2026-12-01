@@ -26,11 +26,13 @@ type Health struct {
 	KernelTable string `json:"kernel_table"`
 	Engine      State  `json:"engine"`
 	Honeypot    State  `json:"honeypot"`
+	Autoblock   State  `json:"autoblock"`
 }
 
 type Supervisor interface {
 	EngineState() State
 	HoneypotState() State
+	AutoblockState() State
 	RestartHoneypot() error
 }
 
@@ -91,6 +93,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	engine := s.supervisor.EngineState()
 	honeypot := s.supervisor.HoneypotState()
+	autoblock := s.supervisor.AutoblockState()
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(Health{
@@ -98,6 +101,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		KernelTable: kernelTable,
 		Engine:      engine,
 		Honeypot:    honeypot,
+		Autoblock:   autoblock,
 	})
 }
 

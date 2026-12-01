@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 
 import argparse
+import hashlib
+import ipaddress
 import json
 import os
+import subprocess
 import sys
 
 TABLE_FAMILY = "inet"
@@ -10,6 +13,9 @@ TABLE_NAME = "ravelin"
 
 DEFAULT_POLICY = "/etc/ravelin/policy.yaml"
 DEFAULT_OUTPUT = "/run/ravelin/rules.json"
+FINGERPRINT_PATH = "/run/ravelin/.last-applied-fingerprint"
+AUTOBLOCK_PATH = "/run/ravelin/denylist.json"
+MAX_AUTOBLOCK_IPS = 500
 
 NFTABLES_HINT = (
     "The 'nftables' Python module is required but was not found.\n"
@@ -83,6 +89,19 @@ def validate_policy(doc):
     if not isinstance(doc.get("allow_icmp"), bool):
         raise ValidationError("allow_icmp must be a boolean")
 
+    inline_drop = doc.get("inline_drop", [])
+    if not isinstance(inline_drop, list):
+        raise ValidationError("inline_drop must be a list of IP addresses")
+    for index, item in enumerate(inline_drop):
+        if not isinstance(item, str):
+            raise ValidationError(f"inline_drop[{index}] must be a string")
+        try:
+            ipaddress.ip_address(item)
+        except ValueError:
+            raise ValidationError(
+                f"inline_drop[{index}] must be a valid IP address")
+    doc["inline_drop"] = inline_drop
+
     nfqueue = doc.get("nfqueue")
     if not isinstance(nfqueue, dict):
         raise ValidationError("nfqueue must be a mapping")
@@ -99,6 +118,29 @@ def validate_policy(doc):
     if not isinstance(honeypot.get("enabled"), bool):
         raise ValidationError("honeypot.enabled must be a boolean")
     validate_int_list(honeypot.get("ports"), "honeypot.ports")
+
+    autoblock = doc.get("autoblock")
+    if autoblock is None:
+        autoblock = {}
+    if not isinstance(autoblock, dict):
+        raise ValidationError("autoblock must be a mapping")
+    if not isinstance(autoblock.get("enabled", False), bool):
+        raise ValidationError("autoblock.enabled must be a boolean")
+    ttl = autoblock.get("ttl_seconds", 3600)
+    if not is_int(ttl) or ttl <= 0:
+        raise ValidationError(
+            "autoblock.ttl_seconds must be a positive integer")
+    max_entries = autoblock.get("max_entries", 10000)
+    if not is_int(max_entries) or max_entries <= 0:
+        raise ValidationError(
+            "autoblock.max_entries must be a positive integer")
+    if not isinstance(autoblock.get("dry_run", False), bool):
+        raise ValidationError("autoblock.dry_run must be a boolean")
+    autoblock.setdefault("enabled", False)
+    autoblock.setdefault("ttl_seconds", 3600)
+    autoblock.setdefault("max_entries", 10000)
+    autoblock.setdefault("dry_run", False)
+    doc["autoblock"] = autoblock
 
     return doc
 
@@ -127,12 +169,67 @@ def _add_rule(chain, expr):
     }
 
 
+def load_autoblock(path=None):
+    if path is None:
+        path = AUTOBLOCK_PATH
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            doc = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(doc, dict):
+        return []
+    ips = doc.get("ips")
+    if not isinstance(ips, list):
+        return []
+    result = []
+    seen = set()
+    for item in ips:
+        if not isinstance(item, str) or item in seen:
+            continue
+        try:
+            ipaddress.ip_address(item)
+        except ValueError:
+            continue
+        seen.add(item)
+        result.append(item)
+    return result
+
+
 def build_ruleset(policy):
     default_policy = policy["default_policy"]
     tcp_ports = sorted(policy["allow_inbound_tcp"])
     udp_ports = sorted(policy["allow_inbound_udp"])
     allow_icmp = policy["allow_icmp"]
     nfqueue = policy["nfqueue"]
+
+    denylist = []
+    seen = set()
+    for item in policy.get("inline_drop", []):
+        if item not in seen:
+            seen.add(item)
+            denylist.append(item)
+    if policy.get("autoblock", {}).get("enabled", False):
+        autoblock_ips = load_autoblock()
+        if len(autoblock_ips) > MAX_AUTOBLOCK_IPS:
+            print(
+                "apply_rules: autoblock list capped at "
+                f"{MAX_AUTOBLOCK_IPS} entries",
+                file=sys.stderr,
+            )
+            autoblock_ips = autoblock_ips[:MAX_AUTOBLOCK_IPS]
+        for item in autoblock_ips:
+            if item not in seen:
+                seen.add(item)
+                denylist.append(item)
+    denylist.sort()
+
+    if nfqueue["enabled"] and not denylist:
+        sys.stderr.write(
+            "nfqueue.enabled=true but denylist is empty: refusing to enable "
+            "queue (this would regress default-deny to default-allow). Add at "
+            "least one inline_drop entry, or set nfqueue.enabled=false.\n")
+        sys.exit(1)
 
     commands = [
         {"add": {"table": {"family": TABLE_FAMILY, "name": TABLE_NAME}}},
@@ -187,6 +284,47 @@ def build_ruleset(policy):
                 "right": 58,
             }},
             {"accept": None},
+        ]))
+
+    commands.append(_add_rule("input", [
+        {"match": {
+            "op": "==",
+            "left": {"payload": {"protocol": "ip6", "field": "nexthdr"}},
+            "right": 17,
+        }},
+        {"match": {
+            "op": "in",
+            "left": {"payload": {"protocol": "udp", "field": "dport"}},
+            "right": {"set": [546, 547]},
+        }},
+        {"accept": None},
+    ]))
+
+    ipv4_drop = [
+        item for item in denylist
+        if ipaddress.ip_address(item).version == 4
+    ]
+    ipv6_drop = [
+        item for item in denylist
+        if ipaddress.ip_address(item).version == 6
+    ]
+    if ipv4_drop:
+        commands.append(_add_rule("input", [
+            {"match": {
+                "op": "in",
+                "left": {"payload": {"protocol": "ip", "field": "saddr"}},
+                "right": {"set": ipv4_drop},
+            }},
+            {"drop": None},
+        ]))
+    if ipv6_drop:
+        commands.append(_add_rule("input", [
+            {"match": {
+                "op": "in",
+                "left": {"payload": {"protocol": "ip6", "field": "saddr"}},
+                "right": {"set": ipv6_drop},
+            }},
+            {"drop": None},
         ]))
 
     if tcp_ports:
@@ -265,6 +403,44 @@ def restore_ruleset(nft, ruleset):
     apply_ruleset(nft, ruleset)
 
 
+def target_fingerprint(policy, ruleset):
+    target = {"policy": policy, "ruleset": ruleset}
+    encoded = json.dumps(
+        target, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def kernel_table_present():
+    try:
+        result = subprocess.run(
+            ["nft", "list", "table", TABLE_FAMILY, TABLE_NAME],
+            capture_output=True,
+            timeout=5,
+        )
+    except Exception:
+        return False
+    return result.returncode == 0
+
+
+def read_fingerprint(path):
+    try:
+        with open(path, "rb") as handle:
+            return handle.read().decode("ascii", "ignore").strip()
+    except OSError:
+        return None
+
+
+def write_fingerprint(path, fingerprint):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, mode=0o755, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(fingerprint)
+
+
+def serialize_ruleset(ruleset):
+    return json.dumps(ruleset, indent=2, sort_keys=True) + "\n"
+
+
 def load_rollback(path):
     if not os.path.exists(path):
         return None
@@ -290,9 +466,17 @@ def load_rollback(path):
 def write_output(path, ruleset):
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, mode=0o755, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(ruleset, handle, indent=2)
-        handle.write("\n")
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(serialize_ruleset(ruleset))
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def parse_args(argv):
@@ -338,6 +522,7 @@ def main(argv=None):
         return 1
 
     ruleset = build_ruleset(policy)
+    fingerprint = target_fingerprint(policy, ruleset)
     ports_tcp = sorted(policy["allow_inbound_tcp"])
     ports_udp = sorted(policy["allow_inbound_udp"])
     nfqueue_enabled = policy["nfqueue"]["enabled"]
@@ -352,6 +537,26 @@ def main(argv=None):
             "ports_udp": ports_udp,
             "nfqueue": nfqueue_enabled,
             "dry_run": True,
+            "fingerprint": fingerprint,
+            "fingerprint_hex": fingerprint,
+        })
+        return 0
+
+    not_dry_run = not args.dry_run
+    kernel_present = kernel_table_present()
+    fingerprint_match = read_fingerprint(FINGERPRINT_PATH) == fingerprint
+    skip_eval = {
+        "kernel": kernel_present,
+        "fingerprint": fingerprint_match,
+        "not_dry_run": not_dry_run,
+    }
+
+    if kernel_present and fingerprint_match and not_dry_run:
+        log_json({
+            "event": "apply_rules",
+            "status": "skipped",
+            "reason": "unchanged",
+            "table": TABLE_NAME,
         })
         return 0
 
@@ -428,14 +633,31 @@ def main(argv=None):
         })
         return 3
 
+    try:
+        write_fingerprint(FINGERPRINT_PATH, fingerprint)
+    except OSError as exc:
+        reason = f"cannot write {FINGERPRINT_PATH}: {exc}"
+        print(f"apply_rules: {reason}", file=sys.stderr)
+        log_json({
+            "event": "apply_rules",
+            "status": "apply_error",
+            "reason": reason,
+            "rolled_back": False,
+        })
+        return 3
+
     log_json({
         "event": "apply_rules",
         "status": "ok",
+        "reason": "applied",
+        "skip_eval": skip_eval,
         "table": TABLE_NAME,
         "ports_tcp": ports_tcp,
         "ports_udp": ports_udp,
         "nfqueue": nfqueue_enabled,
         "dry_run": False,
+        "fingerprint": fingerprint,
+        "fingerprint_hex": fingerprint,
     })
     return 0
 

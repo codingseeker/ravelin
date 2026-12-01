@@ -1,4 +1,4 @@
-module github.com/blank04/ravelin
+module github.com/codingseeker/ravelin
 
 go 1.22
 

@@ -69,6 +69,7 @@ if confirm 'Remove /var/log/ravelin (logs)?'; then
 fi
 
 run rm -f /etc/systemd/system/ravelin.service /etc/systemd/system/ravelin-honeypot.service
+run rm -f /etc/logrotate.d/ravelin
 run systemctl daemon-reload
 
 printf '%s\n' 'To remove the firewall table: sudo nft delete table inet ravelin'

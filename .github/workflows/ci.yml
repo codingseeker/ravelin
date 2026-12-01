@@ -61,6 +61,12 @@ jobs:
         run: ./scripts/setup-fedora.sh
       - name: Check shell syntax
         run: bash -n scripts/*.sh
+      - name: Install Fedora build dependencies
+        run: |
+          dnf install -y \
+            gcc make pkgconf-pkg-config golang \
+            libnetfilter_queue-devel libnfnetlink-devel libmnl-devel \
+            nftables python3 python3-pyyaml python3-nftables jq sudo
       - name: Build all
         run: make all
       - name: Go vet

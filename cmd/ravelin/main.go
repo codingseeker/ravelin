@@ -8,8 +8,8 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/blank04/ravelin/internal/api"
-	"github.com/blank04/ravelin/internal/orchestrator"
+	"github.com/codingseeker/ravelin/internal/api"
+	"github.com/codingseeker/ravelin/internal/orchestrator"
 )
 
 type startupLog struct {
