@@ -23,7 +23,7 @@ go:
 		exit 1; \
 	fi
 	@mkdir -p bin
-	CGO_ENABLED=0 $(GO) build $(GOFLAGS) -o bin/ravelin-daemon ./cmd/ravelin
+	CGO_ENABLED=0 $(GO) build -buildvcs=false $(GOFLAGS) -o bin/ravelin-daemon ./cmd/ravelinCGO_ENABLED=0 $(GO) build -buildvcs=false $(GOFLAGS) -o bin/ravelin-daemon ./cmd/ravelin
 
 clean:
 	rm -rf bin
