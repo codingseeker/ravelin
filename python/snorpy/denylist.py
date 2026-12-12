@@ -4,7 +4,14 @@ import time
 from dataclasses import dataclass
 from typing import Iterable, Optional
 
-from .util import atomic_write, log_json, rfc3339_now, stable_json
+from .util import (
+    atomic_write,
+    canonical_ip_address,
+    canonical_ip_network,
+    log_json,
+    rfc3339_now,
+    stable_json,
+)
 
 DEFAULT_MAX_ENTRIES = 10000
 
@@ -34,11 +41,11 @@ def normalize_ip(value):
     if not isinstance(value, str):
         return None
     try:
-        return str(ipaddress.ip_address(value))
+        return str(canonical_ip_address(value))
     except (TypeError, ValueError):
         pass
     try:
-        net = ipaddress.ip_network(value, strict=False)
+        net = canonical_ip_network(value)
         if net.prefixlen == net.max_prefixlen:
             return str(net.network_address)
         return str(net)

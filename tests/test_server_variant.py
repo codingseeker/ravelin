@@ -63,8 +63,6 @@ def base_server_doc():
 class ServerProfileAndGuardTests(unittest.TestCase):
     def test_bundled_server_presets_are_valid_and_default_deny(self):
         for name in (
-            "server-edge.yaml",
-            "server-internal.yaml",
             "edge-web.yaml",
             "app-node.yaml",
             "bastion.yaml",
@@ -702,6 +700,163 @@ class ListenersHoneypotAndBoundsTests(unittest.TestCase):
         }
         with self.assertRaises(ValidationError):
             validate_policy_doc(doc_bad)
+
+
+class HardeningEdgeCaseTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = pathlib.Path(self.tmp.name)
+        self.run_dir = self.base / "run"
+        self.log_dir = self.base / "log"
+        self.run_dir.mkdir()
+        self.log_dir.mkdir()
+        self.policy = self.base / "policy.yaml"
+        self.state = self.base / "nft-state.json"
+        self.batch_log = self.base / "batches.jsonl"
+        self.nft = self.base / "fake-nft"
+        self.nft.write_text(
+            FAKE_NFT.format(state=str(self.state), log=str(self.batch_log)),
+            encoding="utf-8",
+        )
+        os.chmod(self.nft, 0o755)
+
+    def write_policy(self, **overrides):
+        doc = base_server_doc()
+        doc["paths"] = {
+            "runtime_dir": str(self.run_dir),
+            "rules": str(self.run_dir / "rules.json"),
+            "runtime": str(self.run_dir / "runtime.json"),
+            "denylist": str(self.run_dir / "denylist.json"),
+            "fingerprint": str(self.run_dir / ".fingerprint"),
+            "lock": str(self.run_dir / "apply.lock"),
+            "alerts": str(self.log_dir / "alerts.jsonl"),
+            "honeypot": str(self.log_dir / "honeypot.jsonl"),
+            "blocks": str(self.log_dir / "blocks.jsonl"),
+        }
+        doc.update(overrides)
+        self.policy.write_text(json.dumps(doc), encoding="utf-8")
+
+    def options(self, **extra):
+        return ApplyOptions(policy_path=str(self.policy), nft_path=str(self.nft), **extra)
+
+    def test_ipv6_link_local_and_v4_mapped_ssh_and_admin_exemptions(self):
+        # Link-local with interface zone ID (%eth0) and IPv4-mapped (::ffff:) both parse cleanly.
+        with mock.patch.dict(os.environ, {"SSH_CONNECTION": "fe80::1234%eth0 54321 fe80::1%eth0 2222"}):
+            self.assertEqual(listeners.active_ssh_connection(), ("fe80::1234", 2222))
+        with mock.patch.dict(os.environ, {"SSH_CONNECTION": "::ffff:203.0.113.5 54321 ::ffff:192.0.2.1 2222"}):
+            self.assertEqual(listeners.active_ssh_connection(), ("203.0.113.5", 2222))
+
+        # Active non-default SSH port (2222) and IPv4-mapped client IP are protected from inline_drop,
+        # drop/block rules, and existing denylist entries during target build.
+        self.write_policy(
+            admin_allow_cidrs=["::ffff:198.51.100.0/120", "fe80::1%eth0"],
+            protected_ports={"tcp": [2222], "udp": []},
+            allow={"inbound_tcp": [2222, 80], "inbound_udp": [], "icmp": True, "dhcpv6": True},
+            honeypot={"enabled": True, "role": "edge", "ports": [8080], "collision_policy": "skip"},
+        )
+        denylist_path = self.run_dir / "denylist.json"
+        denylist.write_entries(
+            str(denylist_path),
+            [
+                denylist.BlockEntry("203.0.113.5", 9999999999, "honeypot"),
+                denylist.BlockEntry("::ffff:198.51.100.42", 9999999999, "honeypot"),
+                denylist.BlockEntry("203.0.113.99", 9999999999, "honeypot"),
+            ],
+            now=1000.0,
+        )
+        with mock.patch.dict(os.environ, {"SSH_CONNECTION": "::ffff:203.0.113.5 54321 ::ffff:192.0.2.1 2222"}):
+            target = build_target(self.options(preserve_active_ssh=True))
+        state = nft.target_state(target.ruleset)
+        sets = {s["name"]: s.get("elem", []) for s in state["sets"]}
+        self.assertEqual(sets["denylist_v4"], ["203.0.113.99"])
+        self.assertEqual(sets["denylist_v6"], [])
+
+        # Correlator skips IPv4-mapped addresses matching admin_allow_cidrs and link-local %zone.
+        hp_log = self.log_dir / "hp.jsonl"
+        alerts_log = self.log_dir / "alerts.jsonl"
+        hp_log.write_text("", encoding="utf-8")
+        alerts_log.write_text("", encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            worker = Correlator(CorrelatorConfig(
+                honeypot_log=str(hp_log), alerts_log=str(alerts_log),
+                output_path=str(denylist_path), event_log=str(self.log_dir / "blocks.jsonl"),
+                ttl=300, max_entries=100, allowlist=(),
+                sources=("honeypot",), block_on_honeypot_tag=False,
+                dry_run=False, apply_enabled=False, apply_interval=5.0,
+                policy_path=str(self.policy),
+                admin_allow_cidrs=("198.51.100.0/24",),
+            ))
+            self.assertFalse(worker.add("::ffff:198.51.100.9", "honeypot", now=1000.0))
+            self.assertFalse(worker.add("fe80::99%eth0", "honeypot", now=1000.0))
+            self.assertTrue(worker.add("::ffff:203.0.113.77", "honeypot", now=1000.0))
+            self.assertIn("203.0.113.77", worker.entries)
+
+    def test_preflight_separates_hard_blockers_from_informational_warnings(self):
+        self.write_policy()
+        policy = load_policy(str(self.policy))
+
+        # Docker alone + collision_policy=skip yields informational warnings only (no blockers).
+        def docker_only_run(cmd, timeout=2):
+            if cmd[:2] == ["systemctl", "is-active"] and cmd[2] == "docker":
+                return 0, "active\n", ""
+            return 3, "", ""
+
+        warn_report = preflight.run_preflight(
+            policy,
+            nft_path=str(self.nft),
+            listener_probe=lambda: [("0.0.0.0", 2222)],
+            runner=docker_only_run,
+            path_exists=lambda p: p == "/run/docker.sock",
+        )
+        self.assertTrue(warn_report["ok"])
+        self.assertFalse(warn_report["has_blockers"])
+        self.assertTrue(warn_report["has_warnings"])
+        self.assertEqual(warn_report["blockers"], [])
+        self.assertEqual(len(warn_report["warnings"]), 2)
+
+        with mock.patch("snorpy.sync.run_preflight", return_value=warn_report):
+            apply(self.options(strict_preflight=True))
+
+        # firewalld active becomes a hard blocker.
+        def firewalld_run(cmd, timeout=2):
+            if cmd[:2] == ["systemctl", "is-active"] and cmd[2] == "firewalld":
+                return 0, "active\n", ""
+            return 3, "", ""
+
+        blocker_report = preflight.run_preflight(
+            policy,
+            nft_path=str(self.nft),
+            listener_probe=lambda: [],
+            runner=firewalld_run,
+            path_exists=lambda p: False,
+        )
+        self.assertTrue(blocker_report["has_blockers"])
+        self.assertEqual(len(blocker_report["blockers"]), 1)
+        self.assertIn("firewalld", blocker_report["blockers"][0])
+        with mock.patch("snorpy.sync.run_preflight", return_value=blocker_report):
+            with self.assertRaises(ValidationError):
+                apply(self.options(strict_preflight=True))
+
+    def test_revert_timer_does_not_rollback_superseded_reload(self):
+        self.write_policy()
+        apply(self.options())
+        rb_path = self.run_dir / "rollback.json"
+        rb_path.write_text(
+            json.dumps({"saved_at": 2000.0, "deadline": 2000.0, "target_fingerprint": "new"}),
+            encoding="utf-8",
+        )
+        args = cli.parse_apply_args([
+            "--policy", str(self.policy),
+            "--nft", str(self.nft),
+            "--rollback-file", str(rb_path),
+            "--revert-timer", "1",
+            "--revert-expected-saved-at", "1000.0",
+        ])
+        with mock.patch("snorpy.cli.rollback_apply") as rb_mock:
+            rc = cli._run_revert_timer(args)
+        self.assertEqual(rc, 0)
+        rb_mock.assert_not_called()
 
 
 if __name__ == "__main__":

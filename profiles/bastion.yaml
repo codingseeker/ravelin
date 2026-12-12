@@ -1,3 +1,5 @@
+# Role: Dedicated SSH jump host / administrative bastion server.
+# Exposes only SSH on port 22 with tight autoblock thresholds (min_hits: 1).
 version: 2
 profile: bastion
 
@@ -5,12 +7,15 @@ profile: bastion
 default_policy: drop
 
 # Add jump-host client/corporate VPN CIDRs before enabling production traffic.
+# CIDRs listed here are exempt from autoblock and denylist eviction.
 admin_allow_cidrs: []
 
+# SSH access port protected from inline_drop and decoy port overlap (update if using custom sshd Port).
 protected_ports:
   tcp: [22]
   udp: []
 
+# Strict bastion ingress: SSH (22) only.
 allow:
   inbound_tcp: [22]
   inbound_udp: []
@@ -35,6 +40,7 @@ honeypot:
   enabled: true
   role: bastion
   bind: 0.0.0.0
+  # OpenSSH decoy listener on alt port 2222 to trap automated SSH scanners without blocking port 22.
   ports: [2222]
   banner_profile: openssh
   read_timeout_ms: 2000
@@ -42,6 +48,7 @@ honeypot:
   rate_limit_count: 10
   rate_limit_window_seconds: 60
   open_firewall: true
+  # Skip port 2222 automatically if another SSH daemon/forwarder binds it.
   collision_policy: skip
   max_connections: 128
   max_log_bytes: 52428800

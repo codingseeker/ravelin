@@ -4,6 +4,7 @@ import subprocess
 from dataclasses import dataclass, field
 
 from .errors import NftError
+from .util import canonical_ip_network
 
 TABLE_FAMILY = "inet"
 TABLE_NAME = "ravelin"
@@ -57,7 +58,7 @@ def _payload(protocol, field):
 
 
 def _network_expr(value):
-    network = ipaddress.ip_network(value, strict=False)
+    network = canonical_ip_network(value)
     if network.prefixlen == network.max_prefixlen:
         return str(network.network_address)
     return {
@@ -133,7 +134,7 @@ def _split_networks(values):
     ipv4 = []
     ipv6 = []
     for value in values:
-        network = ipaddress.ip_network(value, strict=False)
+        network = canonical_ip_network(value)
         text = str(network)
         if network.version == 4:
             ipv4.append(text)

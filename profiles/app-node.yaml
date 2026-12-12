@@ -1,19 +1,24 @@
+# Role: Internal application / API worker behind an edge proxy or load balancer.
+# Allows private-network management plus SSH and upstream HTTP app traffic on port 8080.
 version: 2
 profile: app-node
 
 # Default-deny is mandatory.
 default_policy: drop
 
-# Private management/VPC CIDRs never blocked by autoblock/denylist.
+# Private VPC/management RFC1918 CIDRs never blocked by autoblock/denylist.
+# Narrow these CIDRs to your management/load-balancer subnets on shared multi-tenant networks.
 admin_allow_cidrs:
   - 10.0.0.0/8
   - 172.16.0.0/12
   - 192.168.0.0/16
 
+# Critical management ports kept reachable across reloads (change 22 if using a custom SSH port).
 protected_ports:
   tcp: [22]
   udp: []
 
+# Ingress allowlist: SSH (22) + internal application HTTP upstream/health-check listener (8080).
 allow:
   inbound_tcp: [22, 8080]
   inbound_udp: []
@@ -38,6 +43,7 @@ honeypot:
   enabled: true
   role: internal
   bind: 0.0.0.0
+  # Decoy alt-SSH (2222) and Redis (6379) listeners to detect lateral movement without colliding with app port 8080.
   ports: [2222, 6379]
   banner_profile: redis
   read_timeout_ms: 2000
@@ -45,7 +51,7 @@ honeypot:
   rate_limit_count: 10
   rate_limit_window_seconds: 60
   open_firewall: true
-  # Skip decoy ports already bound by active application services.
+  # Skip decoy ports already bound by active application services (e.g. a local Redis instance on 6379).
   collision_policy: skip
   max_connections: 64
   max_log_bytes: 52428800

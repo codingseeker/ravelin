@@ -245,14 +245,26 @@ func (s *Server) Serve() error {
 	listeners := 0
 	if s.listener != nil {
 		listeners++
-		srv := &http.Server{Handler: s.hostGuard(routes)}
+		srv := &http.Server{
+			Handler:           s.hostGuard(routes),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			WriteTimeout:      75 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
 		go func() {
 			errCh <- srv.Serve(s.listener)
 		}()
 	}
 	if s.unixListener != nil {
 		listeners++
-		srv := &http.Server{Handler: s.unixHostGuard(routes)}
+		srv := &http.Server{
+			Handler:           s.unixHostGuard(routes),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			WriteTimeout:      75 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
 		go func() {
 			errCh <- srv.Serve(s.unixListener)
 		}()
@@ -534,8 +546,8 @@ func parseSafeQuery(r *http.Request) (*bool, int, error) {
 	for _, key := range []string{"confirm_timeout", "revert_after"} {
 		if raw := strings.TrimSpace(query.Get(key)); raw != "" {
 			parsed, err := strconv.Atoi(raw)
-			if err != nil || parsed <= 0 {
-				return nil, 0, fmt.Errorf("invalid %s parameter", key)
+			if err != nil || parsed <= 0 || parsed > 86400 {
+				return nil, 0, fmt.Errorf("invalid %s parameter (must be 1..86400)", key)
 			}
 			confirmTimeout = parsed
 			if safePtr == nil {

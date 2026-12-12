@@ -26,12 +26,14 @@ def check_listening_socket_conflicts(policy, listener_probe=None):
     listeners = probe()
     collisions = find_port_collisions(
         policy.honeypot.bind, policy.honeypot.ports, listeners)
+    severity = "blocker" if policy.honeypot.collision_policy == "fail" else "warning"
     return [
         {
             "port": port,
             "bind": policy.honeypot.bind,
             "existing_listener": listener_ip,
             "collision_policy": policy.honeypot.collision_policy,
+            "severity": severity,
         }
         for port, listener_ip in collisions
     ]
@@ -51,7 +53,7 @@ def check_conflicting_firewall_managers(
         rc, out, _ = run(["systemctl", "is-active", unit])
         return rc == 0 and out.strip() == "active"
 
-    # Check firewalld
+    # Check firewalld (hard blocker: competing host firewall manager)
     firewalld_reasons = []
     if unit_active("firewalld"):
         firewalld_reasons.append("systemd unit active")
@@ -60,11 +62,12 @@ def check_conflicting_firewall_managers(
     if firewalld_reasons:
         conflicts.append({
             "manager": "firewalld",
+            "severity": "blocker",
             "reasons": firewalld_reasons,
             "guidance": "disable firewalld or coordinate nftables table ownership",
         })
 
-    # Check ufw
+    # Check ufw (hard blocker: competing host firewall manager)
     ufw_reasons = []
     if unit_active("ufw"):
         ufw_reasons.append("systemd unit active")
@@ -73,11 +76,12 @@ def check_conflicting_firewall_managers(
     if ufw_reasons:
         conflicts.append({
             "manager": "ufw",
+            "severity": "blocker",
             "reasons": ufw_reasons,
             "guidance": "disable ufw before enabling ravelin",
         })
 
-    # Check Docker / container NAT managers
+    # Check Docker / container NAT managers (informational warning: verify forward rules)
     docker_reasons = []
     if unit_active("docker"):
         docker_reasons.append("systemd unit active")
@@ -88,6 +92,7 @@ def check_conflicting_firewall_managers(
     if docker_reasons:
         conflicts.append({
             "manager": "docker",
+            "severity": "warning",
             "reasons": docker_reasons,
             "guidance": "ravelin forward chain drops by default; ensure container NAT/forward rules are compatible",
         })
@@ -97,10 +102,11 @@ def check_conflicting_firewall_managers(
     if rc == 0 and out:
         lowered = out.lower()
         seen = {item["manager"] for item in conflicts}
-        for name in ("firewalld", "ufw", "docker"):
+        for name, sev in (("firewalld", "blocker"), ("ufw", "blocker"), ("docker", "warning")):
             if name in lowered and name not in seen:
                 conflicts.append({
                     "manager": name,
+                    "severity": sev,
                     "reasons": [f"nftables table mentioning '{name}' present"],
                     "guidance": f"verify {name} nftables rules do not conflict with table inet ravelin",
                 })
@@ -115,6 +121,7 @@ def run_preflight(policy, nft_path="nft", listener_probe=None,
         policy, listener_probe=listener_probe)
     firewall_managers = check_conflicting_firewall_managers(
         nft_path=nft_path, runner=runner, path_exists=path_exists)
+    blockers = []
     warnings = []
     errors = []
 
@@ -125,19 +132,27 @@ def run_preflight(policy, nft_path="nft", listener_probe=None,
         )
         if item["collision_policy"] == "fail":
             errors.append(msg)
+            blockers.append(msg)
         else:
             warnings.append(f"{msg} (will be skipped)")
 
     for item in firewall_managers:
-        warnings.append(
+        msg = (
             f"conflicting firewall/NAT manager detected: {item['manager']} "
             f"({', '.join(item['reasons'])}) — {item['guidance']}"
         )
+        if item.get("severity") == "blocker":
+            blockers.append(msg)
+        else:
+            warnings.append(msg)
 
     return {
         "event": "preflight",
         "ok": len(errors) == 0,
+        "has_blockers": len(blockers) > 0,
+        "has_warnings": len(warnings) > 0,
         "has_conflicts": bool(socket_conflicts or firewall_managers),
+        "blockers": blockers,
         "errors": errors,
         "warnings": warnings,
         "socket_conflicts": socket_conflicts,

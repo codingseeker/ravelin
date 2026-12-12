@@ -11,7 +11,13 @@ from typing import Optional
 from .denylist import BlockEntry, load_entries, write_entries
 from .errors import SnorpyError, ValidationError
 from .sync import ApplyOptions, apply, report_validation_error
-from .util import ensure_parent, log_json, rfc3339_now
+from .util import (
+    canonical_ip_address,
+    canonical_ip_network,
+    ensure_parent,
+    log_json,
+    rfc3339_now,
+)
 
 SKIP_NETWORKS = tuple(ipaddress.ip_network(item) for item in (
     "0.0.0.0/8",
@@ -84,9 +90,9 @@ class Correlator:
         self.last_apply = -config.apply_interval
         self.offsets = {}
         self.allowlist = tuple(
-            ipaddress.ip_network(item) for item in config.allowlist)
+            canonical_ip_network(item) for item in config.allowlist)
         self.admin_allow_cidrs = tuple(
-            ipaddress.ip_network(item) for item in config.admin_allow_cidrs)
+            canonical_ip_network(item) for item in config.admin_allow_cidrs)
         self._load_existing()
 
     def _load_existing(self):
@@ -133,7 +139,7 @@ class Correlator:
 
     def _skipped(self, text):
         try:
-            target = ipaddress.ip_network(text, strict=False)
+            target = canonical_ip_network(text)
         except ValueError:
             return True
         for group in (SKIP_NETWORKS, self.admin_allow_cidrs, self.allowlist):
@@ -144,7 +150,7 @@ class Correlator:
 
     @staticmethod
     def _subnet_key(address_str):
-        addr = ipaddress.ip_address(address_str)
+        addr = canonical_ip_address(address_str)
         prefix = 24 if addr.version == 4 else 64
         return str(ipaddress.ip_network(f"{addr}/{prefix}", strict=False))
 
@@ -241,7 +247,7 @@ class Correlator:
         if now is None:
             now = time.time()
         try:
-            address = str(ipaddress.ip_address(text))
+            address = str(canonical_ip_address(text))
         except (TypeError, ValueError):
             return False
         if self._skipped(address):

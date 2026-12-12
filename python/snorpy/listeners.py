@@ -3,6 +3,8 @@ import os
 import socket
 import struct
 
+from .util import canonical_ip_address
+
 
 def _decode_proc_addr(hex_addr, family):
     """Decode Linux /proc/net/tcp{,6} hex IP:PORT into (ip_str, port)."""
@@ -69,7 +71,7 @@ def _addresses_conflict(bind_addr, listener_ip):
     if bind_addr in ("0.0.0.0", "::", "") or listener_ip in ("0.0.0.0", "::", ""):
         return True
     try:
-        return ipaddress.ip_address(bind_addr) == ipaddress.ip_address(listener_ip)
+        return canonical_ip_address(bind_addr) == canonical_ip_address(listener_ip)
     except ValueError:
         return bind_addr == listener_ip
 
@@ -94,7 +96,7 @@ def active_ssh_connection():
     if len(parts) < 4:
         return None
     try:
-        client_ip = str(ipaddress.ip_address(parts[0]))
+        client_ip = str(canonical_ip_address(parts[0]))
         server_port = int(parts[3])
     except ValueError:
         return None

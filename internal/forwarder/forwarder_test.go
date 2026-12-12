@@ -149,3 +149,43 @@ func TestForwarderIsNonBlockingWhenQueueFull(t *testing.T) {
 		t.Fatal("expected excess events to drop when queue is full")
 	}
 }
+
+func TestForwarderStopAbortsSlowWebhookImmediately(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(func() {
+		close(release)
+		srv.Close()
+	})
+
+	f := New(runtimeconfig.ForwardingConfig{
+		Enabled:   true,
+		QueueSize: 8,
+		Webhook:   runtimeconfig.WebhookForwardConfig{Enabled: true, URL: srv.URL, TimeoutMS: 5000},
+	}, runtimeconfig.Paths{})
+	f.Start()
+	f.Emit("audit", `{"event":"slow"}`)
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("webhook request never started")
+	}
+
+	stopStart := time.Now()
+	f.Stop()
+	if elapsed := time.Since(stopStart); elapsed > 500*time.Millisecond {
+		t.Fatalf("Stop() blocked %s waiting for hung webhook", elapsed)
+	}
+}

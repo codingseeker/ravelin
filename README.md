@@ -114,7 +114,7 @@ under `/opt/ravelin/python/snorpy`, wrappers under `/opt/ravelin/python`,
 server presets under `/opt/ravelin/profiles`, units under `/etc/systemd/system`,
 logrotate under `/etc/logrotate.d`, and the example policy at
 `/etc/ravelin/policy.yaml` only when it does not already exist (pass
-`--profile server-edge|server-internal|edge-web|app-node|bastion` for headless
+`--profile edge-web|app-node|bastion` for headless
 server presets, and `--enable` to enable boot persistence). It does not enable
 services unless `--enable` is passed. `uninstall.sh` removes only Ravelin-owned
 configuration. Every setup and install script accepts `--dry-run`.
@@ -412,7 +412,7 @@ the configured address or a loopback alias are rejected with HTTP 400.
 ```json
 {
   "ok": true,
-  "profile": "server-edge",
+  "profile": "edge-web",
   "fingerprint": "...",
   "kernel_table": "present",
   "default_deny": true,
@@ -451,14 +451,28 @@ Endpoints:
 ## Server variant safety
 
 For headless 24/7 servers (`profiles/edge-web.yaml`, `profiles/app-node.yaml`,
-`profiles/bastion.yaml`, `profiles/server-edge.yaml`, `profiles/server-internal.yaml`):
+`profiles/bastion.yaml`):
 
+- Role profiles:
+  - `edge-web`: public web/proxy servers (`allow.inbound_tcp: [22, 80, 443]`, decoys `[2222, 8080]` with `http` banner).
+  - `app-node`: internal upstream workers (`allow.inbound_tcp: [22, 8080]`, RFC1918 `admin_allow_cidrs`, decoys `[2222, 6379]` with `redis` banner).
+  - `bastion`: SSH jump hosts (`allow.inbound_tcp: [22]`, aggressive `min_hits: 1`, decoy `[2222]` with `openssh` banner).
 - `admin_allow_cidrs` and `protected_ports` prevent `inline_drop`, `autoblock`,
-  honeypots, and `drop`/`block` rules from locking out SSH or management paths.
-- `snorpy preflight` / `apply_rules.py --preflight` checks for listening socket
-  collisions and conflicting firewall/NAT managers (`firewalld`, `ufw`, Docker).
+  honeypots, and `drop`/`block` rules from locking out SSH (port `22` or a
+  custom SSH port) or management paths, including IPv4-mapped IPv6 and
+  link-local SSH peers.
+- `snorpy preflight` / `apply_rules.py --preflight` separates hard blockers
+  (active `firewalld`/`ufw`, `collision_policy: fail` socket conflicts) from
+  informational warnings (`collision_policy: skip`, Docker NAT notice).
 - `reload.safe_apply` and `apply_rules.py --revert-after 60` (with `--wait` or
-  detached timer) snapshot the previous ruleset and auto-revert if unconfirmed.
+  detached timer) snapshot the previous ruleset to `/run/ravelin/rollback.json`
+  and auto-revert if unconfirmed, even across `ravelin-daemon` restarts.
+- **Lockout recovery:** run `POST /policy/rollback` (or
+  `apply_rules.py --policy /etc/ravelin/policy.yaml --rollback`) to revert a
+  staged reload immediately; from an out-of-band console, fix
+  `/etc/ravelin/policy.yaml` and restart `ravelin`, or run
+  `nft delete table inet ravelin` after stopping `ravelin` if immediate emergency
+  clearance is required.
 - `honeypot.collision_policy: skip` checks active `/proc/net/tcp{,6}` listeners
   and `EADDRINUSE` so decoy listeners never collide with real server services,
   with bounded read-only `banner_profile` decoys (`openssh`, `http`, `redis`,

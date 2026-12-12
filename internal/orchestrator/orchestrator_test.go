@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -402,4 +403,108 @@ func TestSafeApplyAutoRollbackAndConfirm(t *testing.T) {
 	if rs2.PendingConfirmation || rs2.RollbackCount != 1 || rs2.LastStatus != "ok" {
 		t.Fatalf("expected confirmed state, got %+v", rs2)
 	}
+}
+
+func TestStartResumesPendingRollbackAfterRestart(t *testing.T) {
+	setupStub := func(t *testing.T, rollbackFile string) (string, string, string) {
+		t.Helper()
+		tmp := filepath.Dir(rollbackFile)
+		pyDir := filepath.Join(tmp, "python")
+		if err := os.MkdirAll(pyDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		targetRuntime := filepath.Join(tmp, "runtime.json")
+		rtPath := writeRuntime(t, func(c *runtimeconfig.Runtime) {
+			c.Profile = "edge-web"
+			c.Engine.Enabled = false
+			c.Honeypot.Enabled = false
+			c.Autoblock.Enabled = false
+			c.WatchdogSeconds = 0
+			c.Paths.RuntimeDir = tmp
+			c.Paths.Runtime = targetRuntime
+			c.Paths.Rules = filepath.Join(tmp, "rules.json")
+			c.Paths.Denylist = filepath.Join(tmp, "denylist.json")
+			c.Paths.Alerts = filepath.Join(tmp, "alerts.jsonl")
+			c.Paths.Honeypot = filepath.Join(tmp, "honeypot.jsonl")
+			c.Paths.Blocks = filepath.Join(tmp, "blocks.jsonl")
+		})
+		rtBytes, err := os.ReadFile(rtPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(targetRuntime, rtBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stubApply := "#!/bin/sh\n" +
+			"case \" $* \" in\n" +
+			"  *\" --rollback \"*) rm -f " + rollbackFile + "; echo '{\"status\":\"ok\"}'; exit 0 ;;\n" +
+			"  *) echo '{\"status\":\"ok\"}'; exit 0 ;;\n" +
+			"esac\n"
+		if err := os.WriteFile(filepath.Join(pyDir, "apply_rules.py"), []byte(stubApply), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return pyDir, targetRuntime, rollbackFile
+	}
+
+	// Case 1: overdue deadline on startup immediately rolls back.
+	tmp1 := t.TempDir()
+	rb1 := filepath.Join(tmp1, "rollback.json")
+	past := float64(time.Now().Add(-5 * time.Second).UnixNano()) / 1e9
+	if err := os.WriteFile(rb1, []byte(fmt.Sprintf(`{"saved_at":%.6f,"deadline":%.6f}`, past-10, past)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pyDir1, targetRuntime1, _ := setupStub(t, rb1)
+	m1, err := NewWithOptions(Options{
+		Config:      "/etc/ravelin/policy.yaml",
+		RuntimePath: targetRuntime1,
+		EnginePath:  "/nonexistent/engine",
+		PythonPath:  pyDir1,
+		PythonBin:   "/bin/sh",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m1.Start(); err != nil {
+		t.Fatalf("m1.Start failed: %v", err)
+	}
+	t.Cleanup(m1.Stop)
+	rs1 := m1.ReloadStatus()
+	if rs1.PendingConfirmation || rs1.RollbackCount != 1 || rs1.LastStatus != "rolled_back" {
+		t.Fatalf("expected overdue rollback on Start, got %+v", rs1)
+	}
+
+	// Case 2: future deadline re-arms timer across daemon restart and rolls back after expiry.
+	tmp2 := t.TempDir()
+	rb2 := filepath.Join(tmp2, "rollback.json")
+	nowF := float64(time.Now().UnixNano()) / 1e9
+	future := float64(time.Now().Add(400 * time.Millisecond).UnixNano()) / 1e9
+	if err := os.WriteFile(rb2, []byte(fmt.Sprintf(`{"saved_at":%.6f,"deadline":%.6f}`, nowF, future)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pyDir2, targetRuntime2, _ := setupStub(t, rb2)
+	m2, err := NewWithOptions(Options{
+		Config:      "/etc/ravelin/policy.yaml",
+		RuntimePath: targetRuntime2,
+		EnginePath:  "/nonexistent/engine",
+		PythonPath:  pyDir2,
+		PythonBin:   "/bin/sh",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m2.Start(); err != nil {
+		t.Fatalf("m2.Start failed: %v", err)
+	}
+	t.Cleanup(m2.Stop)
+	if !m2.ReloadStatus().PendingConfirmation {
+		t.Fatalf("expected PendingConfirmation=true right after Start, got %+v", m2.ReloadStatus())
+	}
+	waitUntil := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitUntil) {
+		if rs := m2.ReloadStatus(); !rs.PendingConfirmation && rs.RollbackCount == 1 && rs.LastStatus == "rolled_back" {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("expected resumed timer to roll back, got %+v", m2.ReloadStatus())
 }

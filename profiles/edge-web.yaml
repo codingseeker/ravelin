@@ -1,16 +1,22 @@
+# Role: Public internet-facing web / TLS reverse-proxy server (nginx, Caddy, Envoy).
+# Exposes HTTP/HTTPS plus SSH with strict default-deny and aggressive scan dampening.
 version: 2
 profile: edge-web
 
 # Default-deny is mandatory.
 default_policy: drop
 
-# Populate with bastion/office/VPN management CIDRs.
+# Populate with your bastion, office, or management VPN CIDRs before cutover.
+# CIDRs listed here are never autoblocked or denylisted.
 admin_allow_cidrs: []
 
+# Ports that must remain permitted and cannot be blocked by inline_drop or decoy rules.
+# Replace 22 if sshd listens on a non-default SSH port.
 protected_ports:
   tcp: [22]
   udp: []
 
+# Public ingress allowlist: SSH (22) and HTTP/HTTPS (80, 443) only.
 allow:
   inbound_tcp: [22, 80, 443]
   inbound_udp: []
@@ -22,6 +28,7 @@ inline_drop: []
 reload:
   safe_apply: true
   confirm_timeout_seconds: 60
+  # Keeps the active SSH_CONNECTION peer reachable during policy reloads.
   preserve_active_ssh: true
 
 engine:
@@ -35,6 +42,7 @@ honeypot:
   enabled: true
   role: edge
   bind: 0.0.0.0
+  # Decoy alt-SSH (2222) and alt-HTTP proxy (8080); neither overlaps inbound_tcp [22, 80, 443].
   ports: [2222, 8080]
   banner_profile: http
   read_timeout_ms: 2000
@@ -42,6 +50,7 @@ honeypot:
   rate_limit_count: 10
   rate_limit_window_seconds: 60
   open_firewall: true
+  # Skip a decoy port automatically if a local listener already binds it (use "fail" to abort instead).
   collision_policy: skip
   max_connections: 128
   max_log_bytes: 52428800
