@@ -60,16 +60,28 @@ type Autoblock struct {
 	EventLogPath       string   `json:"event_log_path"`
 }
 
+type NetworkAwareness struct {
+	Enabled                 bool     `json:"enabled"`
+	AllowMDNS               bool     `json:"allow_mdns"`
+	AllowLLMNR              bool     `json:"allow_llmnr"`
+	RoamingSeconds          int      `json:"roaming_seconds"`
+	CaptivePortalMaxSeconds int      `json:"captive_portal_max_seconds"`
+	VPNEndpoints            []string `json:"vpn_endpoints"`
+	VPNInterfaces           []string `json:"vpn_interfaces"`
+	TrustedInterfaces       []string `json:"trusted_interfaces"`
+}
+
 type Runtime struct {
-	Version         int       `json:"version"`
-	PolicyPath      string    `json:"policy_path"`
-	Paths           Paths     `json:"paths"`
-	Engine          Engine    `json:"engine"`
-	Honeypot        Honeypot  `json:"honeypot"`
-	Autoblock       Autoblock `json:"autoblock"`
-	WatchdogSeconds int       `json:"watchdog_seconds"`
-	RuleCount       int       `json:"rule_count"`
-	Fingerprint     string    `json:"fingerprint"`
+	Version          int              `json:"version"`
+	PolicyPath       string           `json:"policy_path"`
+	Paths            Paths            `json:"paths"`
+	Engine           Engine           `json:"engine"`
+	Honeypot         Honeypot         `json:"honeypot"`
+	Autoblock        Autoblock        `json:"autoblock"`
+	WatchdogSeconds  int              `json:"watchdog_seconds"`
+	NetworkAwareness NetworkAwareness `json:"network_awareness"`
+	RuleCount        int              `json:"rule_count"`
+	Fingerprint      string           `json:"fingerprint"`
 }
 
 func Load(path string) (Runtime, error) {
@@ -162,6 +174,12 @@ func (r Runtime) Validate() error {
 				return fmt.Errorf("runtime autoblock source %q is invalid", source)
 			}
 		}
+	}
+	if r.NetworkAwareness.RoamingSeconds < 0 {
+		return fmt.Errorf("runtime network_awareness.roaming_seconds must be >= 0")
+	}
+	if r.NetworkAwareness.CaptivePortalMaxSeconds < 0 || r.NetworkAwareness.CaptivePortalMaxSeconds > 3600 {
+		return fmt.Errorf("runtime network_awareness.captive_portal_max_seconds is out of range")
 	}
 	if r.WatchdogSeconds < 0 {
 		return fmt.Errorf("runtime watchdog_seconds must be >= 0")
