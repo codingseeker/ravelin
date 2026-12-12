@@ -1,0 +1,86 @@
+version: 2
+profile: server-internal
+
+# Default-deny is mandatory. Snorpy rejects any other value.
+default_policy: drop
+
+# Private management networks never blocked by autoblock/denylist and
+# explicitly preserved for protected admin ports.
+admin_allow_cidrs:
+  - 10.0.0.0/8
+  - 172.16.0.0/12
+  - 192.168.0.0/16
+
+# Admin access ports that must remain allowed and cannot be shadowed by
+# honeypot listeners or unrestricted drop/block rules.
+protected_ports:
+  tcp: [22]
+  udp: []
+
+allow:
+  inbound_tcp: [22]
+  inbound_udp: []
+  icmp: true
+  dhcpv6: true
+
+inline_drop: []
+
+reload:
+  safe_apply: true
+  confirm_timeout_seconds: 60
+  preserve_active_ssh: true
+
+engine:
+  enabled: true
+  queue_num: 100
+  # Fail-open inspection only; table inet ravelin remains default-deny.
+  queue_bypass: true
+  max_queue_len: 4096
+  max_alerts_bytes: 52428800
+
+honeypot:
+  enabled: true
+  role: internal
+  bind: 0.0.0.0
+  ports: [2222]
+  banner: "SSH-2.0-OpenSSH_9.3"
+  read_timeout_ms: 2000
+  max_read_bytes: 512
+  rate_limit_count: 10
+  rate_limit_window_seconds: 60
+  open_firewall: true
+  # Skip decoy ports if an internal service binds the same port.
+  collision_policy: skip
+  max_connections: 64
+  max_log_bytes: 52428800
+
+autoblock:
+  enabled: true
+  ttl_seconds: 1800
+  max_entries: 5000
+  dry_run: false
+  allowlist: []
+  sources: [honeypot, alerts]
+  block_on_honeypot_tag: false
+  min_hits: 3
+  hit_window_seconds: 60
+  require_established: true
+  udp_min_hits: 5
+  udp_window_seconds: 60
+  max_event_log_bytes: 52428800
+
+rule_files: []
+
+rules:
+  - sid: 1000101
+    rev: 1
+    action: alert
+    msg: "Unexpected lateral probe on internal decoy"
+    proto: tcp
+    dport: 2222
+    threshold:
+      track: by_src
+      count: 5
+      seconds: 60
+
+watchdog_seconds: 30

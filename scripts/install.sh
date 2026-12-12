@@ -2,22 +2,45 @@
 set -euo pipefail
 
 DRY_RUN=0
+PROFILE="standard"
 
-for arg in "$@"; do
-    case "$arg" in
+while (( $# > 0 )); do
+    case "$1" in
         --dry-run)
             DRY_RUN=1
+            shift
+            ;;
+        --profile)
+            if (( $# < 2 )); then
+                printf 'error: --profile requires an argument\n' >&2
+                exit 2
+            fi
+            PROFILE="$2"
+            shift 2
+            ;;
+        --profile=*)
+            PROFILE="${1#--profile=}"
+            shift
             ;;
         -h|--help)
-            printf 'usage: %s [--dry-run]\n' "$0"
+            printf 'usage: %s [--dry-run] [--profile standard|server-edge|server-internal]\n' "$0"
             exit 0
             ;;
         *)
-            printf 'error: unknown argument: %s\n' "$arg" >&2
+            printf 'error: unknown argument: %s\n' "$1" >&2
             exit 2
             ;;
     esac
 done
+
+case "$PROFILE" in
+    standard|server-edge|server-internal)
+        ;;
+    *)
+        printf 'error: unknown profile: %s (expected standard, server-edge, or server-internal)\n' "$PROFILE" >&2
+        exit 2
+        ;;
+esac
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -62,10 +85,25 @@ for module in "$ROOT"/python/snorpy/*.py; do
     run install -m 0644 "$module" /opt/ravelin/python/snorpy/
 done
 
+if [[ -d "$ROOT/profiles" ]]; then
+    run install -d -m 0755 /opt/ravelin/profiles
+    for preset in "$ROOT"/profiles/*.yaml; do
+        if [[ -f "$preset" ]]; then
+            run install -m 0644 "$preset" /opt/ravelin/profiles/
+        fi
+    done
+fi
+
+POLICY_SRC="$ROOT/policy.yaml"
+if [[ "$PROFILE" != "standard" ]]; then
+    POLICY_SRC="$ROOT/profiles/$PROFILE.yaml"
+    [[ -f "$POLICY_SRC" ]] || die "profile policy missing: $POLICY_SRC"
+fi
+
 if [[ -e /etc/ravelin/policy.yaml ]]; then
     printf 'keeping existing /etc/ravelin/policy.yaml\n'
 else
-    run install -m 0644 "$ROOT/policy.yaml" /etc/ravelin/policy.yaml
+    run install -m 0644 "$POLICY_SRC" /etc/ravelin/policy.yaml
 fi
 
 if (( DRY_RUN )); then

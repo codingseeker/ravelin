@@ -1,5 +1,6 @@
 /var/log/ravelin/honeypot.jsonl {
     daily
+    maxsize 50M
     rotate 14
     compress
     missingok
@@ -8,6 +9,7 @@
 }
 /var/log/ravelin/alerts.jsonl {
     daily
+    maxsize 50M
     rotate 14
     compress
     missingok
@@ -16,6 +18,7 @@
 }
 /var/log/ravelin/blocks.jsonl {
     daily
+    maxsize 50M
     rotate 14
     compress
     missingok

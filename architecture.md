@@ -377,7 +377,9 @@ Other endpoints:
 
 - `GET /metrics` (JSON counters or Prometheus text via `?format=prometheus`)
 - `POST /policy/validate`
-- `POST /policy/reload`
+- `POST /policy/reload` (optional `?safe=true&confirm_timeout=<sec>`)
+- `POST /policy/confirm`
+- `POST /policy/rollback`
 - `POST /rules/reload` (compatibility alias)
 - `POST /honeypot/restart`
 

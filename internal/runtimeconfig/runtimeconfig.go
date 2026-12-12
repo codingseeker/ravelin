@@ -22,12 +22,13 @@ type Paths struct {
 }
 
 type Engine struct {
-	Enabled     bool   `json:"enabled"`
-	QueueNum    int    `json:"queue_num"`
-	QueueBypass bool   `json:"queue_bypass"`
-	MaxQueueLen int    `json:"max_queue_len"`
-	RulesPath   string `json:"rules_path"`
-	AlertsPath  string `json:"alerts_path"`
+	Enabled        bool   `json:"enabled"`
+	QueueNum       int    `json:"queue_num"`
+	QueueBypass    bool   `json:"queue_bypass"`
+	MaxQueueLen    int    `json:"max_queue_len"`
+	MaxAlertsBytes int64  `json:"max_alerts_bytes"`
+	RulesPath      string `json:"rules_path"`
+	AlertsPath     string `json:"alerts_path"`
 }
 
 type Honeypot struct {
@@ -40,6 +41,10 @@ type Honeypot struct {
 	RateLimitCount         int    `json:"rate_limit_count"`
 	RateLimitWindowSeconds int    `json:"rate_limit_window_seconds"`
 	OpenFirewall           bool   `json:"open_firewall"`
+	Role                   string `json:"role"`
+	CollisionPolicy        string `json:"collision_policy"`
+	MaxConnections         int    `json:"max_connections"`
+	MaxLogBytes            int64  `json:"max_log_bytes"`
 	LogPath                string `json:"log_path"`
 }
 
@@ -56,20 +61,36 @@ type Autoblock struct {
 	RequireEstablished bool     `json:"require_established"`
 	UDPMinHits         int      `json:"udp_min_hits"`
 	UDPWindowSeconds   int      `json:"udp_window_seconds"`
+	MaxEventLogBytes   int64    `json:"max_event_log_bytes"`
 	DenylistPath       string   `json:"denylist_path"`
 	EventLogPath       string   `json:"event_log_path"`
 }
 
+type ProtectedPorts struct {
+	TCP []int `json:"tcp"`
+	UDP []int `json:"udp"`
+}
+
+type ReloadConfig struct {
+	SafeApply             bool `json:"safe_apply"`
+	ConfirmTimeoutSeconds int  `json:"confirm_timeout_seconds"`
+	PreserveActiveSSH     bool `json:"preserve_active_ssh"`
+}
+
 type Runtime struct {
-	Version         int       `json:"version"`
-	PolicyPath      string    `json:"policy_path"`
-	Paths           Paths     `json:"paths"`
-	Engine          Engine    `json:"engine"`
-	Honeypot        Honeypot  `json:"honeypot"`
-	Autoblock       Autoblock `json:"autoblock"`
-	WatchdogSeconds int       `json:"watchdog_seconds"`
-	RuleCount       int       `json:"rule_count"`
-	Fingerprint     string    `json:"fingerprint"`
+	Version         int            `json:"version"`
+	Profile         string         `json:"profile"`
+	PolicyPath      string         `json:"policy_path"`
+	Paths           Paths          `json:"paths"`
+	AdminAllowCIDRs []string       `json:"admin_allow_cidrs"`
+	ProtectedPorts  ProtectedPorts `json:"protected_ports"`
+	Reload          ReloadConfig   `json:"reload"`
+	Engine          Engine         `json:"engine"`
+	Honeypot        Honeypot       `json:"honeypot"`
+	Autoblock       Autoblock      `json:"autoblock"`
+	WatchdogSeconds int            `json:"watchdog_seconds"`
+	RuleCount       int            `json:"rule_count"`
+	Fingerprint     string         `json:"fingerprint"`
 }
 
 func Load(path string) (Runtime, error) {
@@ -145,6 +166,20 @@ func (r Runtime) Validate() error {
 		if r.Honeypot.ReadTimeoutMS <= 0 || r.Honeypot.MaxReadBytes <= 0 {
 			return fmt.Errorf("runtime honeypot limits must be positive")
 		}
+		if r.Honeypot.CollisionPolicy != "" &&
+			r.Honeypot.CollisionPolicy != "fail" &&
+			r.Honeypot.CollisionPolicy != "skip" {
+			return fmt.Errorf("runtime honeypot.collision_policy %q is invalid", r.Honeypot.CollisionPolicy)
+		}
+		if r.Honeypot.MaxConnections < 0 || r.Honeypot.MaxLogBytes < 0 {
+			return fmt.Errorf("runtime honeypot bounds must be non-negative")
+		}
+	}
+	if r.Reload.ConfirmTimeoutSeconds < 0 {
+		return fmt.Errorf("runtime reload.confirm_timeout_seconds must be >= 0")
+	}
+	if r.Engine.MaxAlertsBytes < 0 || r.Autoblock.MaxEventLogBytes < 0 {
+		return fmt.Errorf("runtime log byte caps must be >= 0")
 	}
 	if r.Autoblock.Enabled {
 		if r.Autoblock.TTLSeconds <= 0 || r.Autoblock.MaxEntries <= 0 {

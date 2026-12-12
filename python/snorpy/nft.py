@@ -107,6 +107,28 @@ def _port_accept(protocol, ports):
     ])
 
 
+def _admin_port_accept(chain, ip_proto, cidrs, l4_proto, ports):
+    return _add_rule(chain, [
+        _match(_payload(ip_proto, "saddr"),
+               {"set": sorted(
+                   (_network_expr(value) for value in cidrs),
+                   key=lambda item: json.dumps(item, sort_keys=True))}),
+        _match(_payload(l4_proto, "dport"), {"set": sorted(ports)}),
+        {"accept": None},
+    ])
+
+
+def _append_admin_port_rules(commands, chain, ipv4_admin, ipv6_admin, tcp_ports, udp_ports):
+    if ipv4_admin and tcp_ports:
+        commands.append(_admin_port_accept(chain, "ip", ipv4_admin, "tcp", tcp_ports))
+    if ipv6_admin and tcp_ports:
+        commands.append(_admin_port_accept(chain, "ip6", ipv6_admin, "tcp", tcp_ports))
+    if ipv4_admin and udp_ports:
+        commands.append(_admin_port_accept(chain, "ip", ipv4_admin, "udp", udp_ports))
+    if ipv6_admin and udp_ports:
+        commands.append(_admin_port_accept(chain, "ip6", ipv6_admin, "udp", udp_ports))
+
+
 def _split_networks(values):
     ipv4 = []
     ipv6 = []
@@ -131,6 +153,10 @@ def build_ruleset(policy, denylist=None):
     denylist = list(denylist or [])
     ipv4_inline, ipv6_inline = _split_networks(list(policy.inline_drop))
     ipv4_deny, ipv6_deny = _split_networks(denylist)
+    ipv4_admin, ipv6_admin = _split_networks(list(getattr(policy, "admin_allow_cidrs", ())))
+    protected = getattr(policy, "protected_ports", None)
+    protected_tcp = list(protected.tcp) if protected else []
+    protected_udp = list(protected.udp) if protected else []
 
     commands = [
         {"add": {"table": {"family": TABLE_FAMILY, "name": TABLE_NAME}}},
@@ -175,12 +201,21 @@ def build_ruleset(policy, denylist=None):
     ]
 
     if policy.engine.enabled:
+        _append_admin_port_rules(
+            commands, "inspect", ipv4_admin, ipv6_admin,
+            protected_tcp, protected_udp,
+        )
         commands.append(_add_rule("inspect", [
             {"queue": {
                 "num": policy.engine.queue_num,
                 "flags": "bypass",
             }},
         ]))
+
+    _append_admin_port_rules(
+        commands, "input", ipv4_admin, ipv6_admin,
+        protected_tcp, protected_udp,
+    )
 
     if ipv4_inline:
         commands.append(_address_drop("ip", ipv4_inline))
@@ -224,7 +259,7 @@ def build_ruleset(policy, denylist=None):
     return {"nftables": commands}
 
 
-def panic_ruleset():
+def panic_ruleset(protected_tcp=None, protected_udp=None, admin_allow_cidrs=None):
     commands = [
         {"add": {"table": {"family": TABLE_FAMILY, "name": TABLE_NAME}}},
         {"add": {"chain": {
@@ -247,6 +282,14 @@ def panic_ruleset():
             "type": "filter", "hook": "output", "prio": 0,
             "policy": "accept",
         }}},
+    ]
+    if admin_allow_cidrs and (protected_tcp or protected_udp):
+        ipv4_admin, ipv6_admin = _split_networks(list(admin_allow_cidrs))
+        _append_admin_port_rules(
+            commands, "input", ipv4_admin, ipv6_admin,
+            list(protected_tcp or ()), list(protected_udp or ()),
+        )
+    commands.extend([
         _add_rule("input", [
             _match({"ct": {"key": "state"}},
                    {"set": ["established", "related"]}),
@@ -269,7 +312,37 @@ def panic_ruleset():
             _match(_payload("udp", "dport"), {"set": [68]}),
             {"accept": None},
         ]),
-    ]
+    ])
+    if not admin_allow_cidrs:
+        if protected_tcp:
+            commands.append(_port_accept("tcp", list(protected_tcp)))
+        if protected_udp:
+            commands.append(_port_accept("udp", list(protected_udp)))
+    return {"nftables": commands}
+
+
+def _strip_volatile(value):
+    if isinstance(value, dict):
+        return {
+            k: _strip_volatile(v)
+            for k, v in value.items()
+            if k not in VOLATILE_FIELDS
+        }
+    if isinstance(value, list):
+        return [_strip_volatile(item) for item in value]
+    return value
+
+
+def snapshot_to_ruleset(doc):
+    """Convert `nft -j list table` output into an `add` ruleset batch for rollback."""
+    commands = []
+    for item in doc.get("nftables", []):
+        if not isinstance(item, dict) or "metainfo" in item:
+            continue
+        for key in ("table", "set", "chain", "rule"):
+            if key in item:
+                commands.append({"add": {key: _strip_volatile(item[key])}})
+                break
     return {"nftables": commands}
 
 

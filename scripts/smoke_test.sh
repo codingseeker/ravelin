@@ -384,9 +384,57 @@ pass "non-loopback Host header rejected"
 if ! metrics="$(curl -sf --max-time 5 "$API/metrics")"; then
     fail "GET /metrics returns structured counters" "metrics endpoint failed"
 fi
-if ! jq -e 'has("packets_inspected") and has("alerts_emitted") and has("drops") and has("active_denylist_count") and (.child_restarts | has("total"))' >/dev/null 2>&1 <<< "$metrics"; then
+if ! jq -e 'has("packets_inspected") and has("alerts_emitted") and has("drops") and has("active_denylist_count") and (.child_restarts | has("total")) and (.reload | has("total"))' >/dev/null 2>&1 <<< "$metrics"; then
     fail "GET /metrics returns structured counters" "unexpected metrics payload: $metrics"
 fi
 pass "GET /metrics returns structured counters"
+
+# Verify server-edge profile with admin_allow_cidrs, protected_ports, and safe-apply confirm.
+python3 - "$REPO_ROOT/profiles/server-edge.yaml" "$SMOKE_POLICY" "$SMOKE_RUN_DIR" \
+    "$SMOKE_LOG_DIR" "$SMOKE_RULES_FILE" "$SMOKE_QUEUE" "$SMOKE_HONEYPOT_PORT" <<'PY'
+import sys
+import yaml
+
+source, target, run_dir, log_dir, rules_file, queue_num, hp_port = sys.argv[1:]
+with open(source, encoding="utf-8") as handle:
+    doc = yaml.safe_load(handle)
+doc["admin_allow_cidrs"] = ["198.51.100.0/24"]
+doc["protected_ports"] = {"tcp": [22], "udp": []}
+doc["engine"]["queue_num"] = int(queue_num)
+doc["watchdog_seconds"] = 2
+doc["honeypot"]["ports"] = [int(hp_port)]
+doc["rule_files"] = [rules_file]
+doc["paths"] = {
+    "runtime_dir": run_dir,
+    "rules": f"{run_dir}/rules.json",
+    "runtime": f"{run_dir}/runtime.json",
+    "denylist": f"{run_dir}/denylist.json",
+    "fingerprint": f"{run_dir}/.last-applied-fingerprint",
+    "lock": f"{run_dir}/apply.lock",
+    "alerts": f"{log_dir}/alerts.jsonl",
+    "honeypot": f"{log_dir}/honeypot.jsonl",
+    "blocks": f"{log_dir}/blocks.jsonl",
+}
+with open(target, "w", encoding="utf-8") as handle:
+    yaml.safe_dump(doc, handle, sort_keys=False)
+PY
+
+if ! safe_reload="$(curl -sf --max-time 15 -X POST "$API/policy/reload?safe=true&confirm_timeout=30")"; then
+    fail "server profile safe-apply reload and confirm" "safe reload failed"
+fi
+if ! jq -e '.ok == true and .pending_confirmation == true' >/dev/null 2>&1 <<< "$safe_reload"; then
+    fail "server profile safe-apply reload and confirm" "expected pending_confirmation=true: $safe_reload"
+fi
+if ! confirm_res="$(curl -sf --max-time 15 -X POST "$API/policy/confirm")"; then
+    fail "server profile safe-apply reload and confirm" "confirm failed"
+fi
+if ! jq -e '.ok == true' >/dev/null 2>&1 <<< "$confirm_res"; then
+    fail "server profile safe-apply reload and confirm" "unexpected confirm payload: $confirm_res"
+fi
+srv_ruleset="$(nft list table inet ravelin)" || fail "server profile safe-apply reload and confirm" "table missing"
+if [[ "$srv_ruleset" != *"198.51.100.0/24"* ]] || [[ "$srv_ruleset" != *"dport 22"* && "$srv_ruleset" != *"dport { 22"* ]]; then
+    fail "server profile safe-apply reload and confirm" "admin_allow_cidrs/protected_ports missing in kernel table"
+fi
+pass "server profile safe-apply reload and confirm"
 
 exit "$FAILED"

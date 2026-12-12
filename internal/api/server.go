@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,16 +27,48 @@ type State struct {
 	LastExit *int `json:"last_exit"`
 }
 
+type ReloadStatus struct {
+	LastStatus          string `json:"last_status"`
+	LastReloadAt        string `json:"last_reload_at,omitempty"`
+	LastError           string `json:"last_error,omitempty"`
+	PendingConfirmation bool   `json:"pending_confirmation"`
+	ConfirmDeadline     string `json:"confirm_deadline,omitempty"`
+	ReloadCount         uint64 `json:"reload_count"`
+	ReloadErrors        uint64 `json:"reload_errors"`
+	RollbackCount       uint64 `json:"rollback_count"`
+	EngineReloadCount   uint64 `json:"engine_reload_count"`
+	EngineReloadErrors  uint64 `json:"engine_reload_errors"`
+	EngineLastReloadOK  bool   `json:"engine_last_reload_ok"`
+	EngineLastReloadErr string `json:"engine_last_reload_error,omitempty"`
+}
+
+type DenylistHealth struct {
+	ActiveEntries int `json:"active_entries"`
+	MaxEntries    int `json:"max_entries"`
+}
+
+type CounterSummary struct {
+	PacketsInspected uint64 `json:"packets_inspected"`
+	AlertsEmitted    uint64 `json:"alerts_emitted"`
+	Drops            uint64 `json:"drops"`
+	QueueOverruns    uint64 `json:"queue_overruns"`
+}
+
 type Health struct {
-	OK               bool   `json:"ok"`
-	KernelTable      string `json:"kernel_table"`
-	DefaultDeny      bool   `json:"default_deny"`
-	EngineEnabled    bool   `json:"engine_enabled"`
-	Engine           State  `json:"engine"`
-	HoneypotEnabled  bool   `json:"honeypot_enabled"`
-	Honeypot         State  `json:"honeypot"`
-	AutoblockEnabled bool   `json:"autoblock_enabled"`
-	Autoblock        State  `json:"autoblock"`
+	OK               bool           `json:"ok"`
+	Profile          string         `json:"profile,omitempty"`
+	Fingerprint      string         `json:"fingerprint,omitempty"`
+	KernelTable      string         `json:"kernel_table"`
+	DefaultDeny      bool           `json:"default_deny"`
+	EngineEnabled    bool           `json:"engine_enabled"`
+	Engine           State          `json:"engine"`
+	HoneypotEnabled  bool           `json:"honeypot_enabled"`
+	Honeypot         State          `json:"honeypot"`
+	AutoblockEnabled bool           `json:"autoblock_enabled"`
+	Autoblock        State          `json:"autoblock"`
+	Denylist         DenylistHealth `json:"denylist"`
+	Counters         CounterSummary `json:"counters"`
+	ReloadStatus     ReloadStatus   `json:"reload_status"`
 }
 
 type ChildRestarts struct {
@@ -45,12 +78,33 @@ type ChildRestarts struct {
 	Total     int `json:"total"`
 }
 
+type ReloadMetrics struct {
+	Total               uint64 `json:"total"`
+	Errors              uint64 `json:"errors"`
+	Rollbacks           uint64 `json:"rollbacks"`
+	PendingConfirmation bool   `json:"pending_confirmation"`
+	LastSuccess         bool   `json:"last_success"`
+	EngineReloads       uint64 `json:"engine_reloads"`
+	EngineReloadErrors  uint64 `json:"engine_reload_errors"`
+}
+
 type Metrics struct {
 	PacketsInspected    uint64        `json:"packets_inspected"`
 	AlertsEmitted       uint64        `json:"alerts_emitted"`
 	Drops               uint64        `json:"drops"`
+	QueueOverruns       uint64        `json:"queue_overruns"`
 	ActiveDenylistCount int           `json:"active_denylist_count"`
+	DenylistMaxEntries  int           `json:"denylist_max_entries"`
+	KernelTablePresent  bool          `json:"kernel_table_present"`
+	DefaultDeny         bool          `json:"default_deny"`
 	ChildRestarts       ChildRestarts `json:"child_restarts"`
+	Reload              ReloadMetrics `json:"reload"`
+}
+
+type ReloadResult struct {
+	Output              string `json:"output"`
+	PendingConfirmation bool   `json:"pending_confirmation"`
+	ConfirmDeadline     string `json:"confirm_deadline,omitempty"`
 }
 
 type Supervisor interface {
@@ -60,7 +114,13 @@ type Supervisor interface {
 	EngineEnabled() bool
 	HoneypotEnabled() bool
 	AutoblockEnabled() bool
+	Profile() string
+	Fingerprint() string
+	ReloadStatus() ReloadStatus
 	Reload() (string, error)
+	ReloadWithOptions(safe *bool, confirmTimeout int) (ReloadResult, error)
+	ConfirmReload() (string, error)
+	Rollback() (string, error)
 	Validate() (string, error)
 	RestartHoneypot() error
 	NftPath() string
@@ -163,6 +223,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/metrics", s.handleMetrics)
 	mux.HandleFunc("/policy/validate", s.handleValidate)
 	mux.Handle("/policy/reload", s.authGuard(http.HandlerFunc(s.handleReload)))
+	mux.Handle("/policy/confirm", s.authGuard(http.HandlerFunc(s.handleConfirm)))
+	mux.Handle("/policy/rollback", s.authGuard(http.HandlerFunc(s.handleRollback)))
 	mux.Handle("/rules/reload", s.authGuard(http.HandlerFunc(s.handleReload)))
 	mux.Handle("/honeypot/restart", s.authGuard(http.HandlerFunc(s.handleHoneypotRestart)))
 	return mux
@@ -291,6 +353,13 @@ func (s *Server) hostGuard(next http.Handler) http.Handler {
 	})
 }
 
+func boolToGauge(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -309,6 +378,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	engineEnabled := s.supervisor.EngineEnabled()
 	honeypotEnabled := s.supervisor.HoneypotEnabled()
 	autoblockEnabled := s.supervisor.AutoblockEnabled()
+	metrics := s.supervisor.Metrics()
+	reloadStatus := s.supervisor.ReloadStatus()
 	ok := status.Present && status.DefaultDeny &&
 		(!engineEnabled || engine.Running) &&
 		(!honeypotEnabled || honeypot.Running) &&
@@ -317,6 +388,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(Health{
 		OK:               ok,
+		Profile:          s.supervisor.Profile(),
+		Fingerprint:      s.supervisor.Fingerprint(),
 		KernelTable:      kernelTable,
 		DefaultDeny:      status.DefaultDeny,
 		EngineEnabled:    engineEnabled,
@@ -325,6 +398,17 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Honeypot:         honeypot,
 		AutoblockEnabled: autoblockEnabled,
 		Autoblock:        autoblock,
+		Denylist: DenylistHealth{
+			ActiveEntries: metrics.ActiveDenylistCount,
+			MaxEntries:    metrics.DenylistMaxEntries,
+		},
+		Counters: CounterSummary{
+			PacketsInspected: metrics.PacketsInspected,
+			AlertsEmitted:    metrics.AlertsEmitted,
+			Drops:            metrics.Drops,
+			QueueOverruns:    metrics.QueueOverruns,
+		},
+		ReloadStatus: reloadStatus,
 	})
 }
 
@@ -347,19 +431,49 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 				"ravelin_alerts_emitted_total %d\n"+
 				"# TYPE ravelin_packets_dropped_total counter\n"+
 				"ravelin_packets_dropped_total %d\n"+
+				"# TYPE ravelin_queue_overruns_total counter\n"+
+				"ravelin_queue_overruns_total %d\n"+
 				"# TYPE ravelin_denylist_active_entries gauge\n"+
 				"ravelin_denylist_active_entries %d\n"+
+				"# TYPE ravelin_denylist_max_entries gauge\n"+
+				"ravelin_denylist_max_entries %d\n"+
+				"# TYPE ravelin_kernel_table_present gauge\n"+
+				"ravelin_kernel_table_present %d\n"+
+				"# TYPE ravelin_default_deny gauge\n"+
+				"ravelin_default_deny %d\n"+
 				"# TYPE ravelin_child_restarts_total counter\n"+
 				"ravelin_child_restarts_total{child=\"engine\"} %d\n"+
 				"ravelin_child_restarts_total{child=\"honeypot\"} %d\n"+
-				"ravelin_child_restarts_total{child=\"autoblock\"} %d\n",
+				"ravelin_child_restarts_total{child=\"autoblock\"} %d\n"+
+				"# TYPE ravelin_policy_reloads_total counter\n"+
+				"ravelin_policy_reloads_total %d\n"+
+				"# TYPE ravelin_policy_reload_errors_total counter\n"+
+				"ravelin_policy_reload_errors_total %d\n"+
+				"# TYPE ravelin_policy_rollbacks_total counter\n"+
+				"ravelin_policy_rollbacks_total %d\n"+
+				"# TYPE ravelin_policy_pending_confirmation gauge\n"+
+				"ravelin_policy_pending_confirmation %d\n"+
+				"# TYPE ravelin_engine_reloads_total counter\n"+
+				"ravelin_engine_reloads_total %d\n"+
+				"# TYPE ravelin_engine_reload_errors_total counter\n"+
+				"ravelin_engine_reload_errors_total %d\n",
 			metrics.PacketsInspected,
 			metrics.AlertsEmitted,
 			metrics.Drops,
+			metrics.QueueOverruns,
 			metrics.ActiveDenylistCount,
+			metrics.DenylistMaxEntries,
+			boolToGauge(metrics.KernelTablePresent),
+			boolToGauge(metrics.DefaultDeny),
 			metrics.ChildRestarts.Engine,
 			metrics.ChildRestarts.Honeypot,
 			metrics.ChildRestarts.Autoblock,
+			metrics.Reload.Total,
+			metrics.Reload.Errors,
+			metrics.Reload.Rollbacks,
+			boolToGauge(metrics.Reload.PendingConfirmation),
+			metrics.Reload.EngineReloads,
+			metrics.Reload.EngineReloadErrors,
 		)
 		return
 	}
@@ -387,12 +501,82 @@ func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func parseSafeQuery(r *http.Request) (*bool, int, error) {
+	query := r.URL.Query()
+	var safePtr *bool
+	if raw := strings.TrimSpace(query.Get("safe")); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			return nil, 0, fmt.Errorf("invalid safe parameter: %w", err)
+		}
+		safePtr = &parsed
+	}
+	confirmTimeout := 0
+	if raw := strings.TrimSpace(query.Get("confirm_timeout")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed <= 0 {
+			return nil, 0, fmt.Errorf("invalid confirm_timeout parameter")
+		}
+		confirmTimeout = parsed
+	}
+	return safePtr, confirmTimeout, nil
+}
+
 func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	output, err := s.supervisor.Reload()
+	safePtr, confirmTimeout, err := parseSafeQuery(r)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		writeOutput(w, "", err)
+		return
+	}
+	res, err := s.supervisor.ReloadWithOptions(safePtr, confirmTimeout)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		writeOutput(w, res.Output, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	payload := map[string]any{
+		"ok":                   true,
+		"output":               res.Output,
+		"pending_confirmation": res.PendingConfirmation,
+	}
+	if res.ConfirmDeadline != "" {
+		payload["confirm_deadline"] = res.ConfirmDeadline
+	}
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func (s *Server) handleConfirm(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	output, err := s.supervisor.ConfirmReload()
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		writeOutput(w, output, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":     true,
+		"output": output,
+	})
+}
+
+func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	output, err := s.supervisor.Rollback()
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		writeOutput(w, output, err)

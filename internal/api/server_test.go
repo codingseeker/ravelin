@@ -21,31 +21,65 @@ type stubSupervisor struct {
 	engineEnabled    bool
 	honeypotEnabled  bool
 	autoblockEnabled bool
+	profile          string
+	fingerprint      string
+	reloadStatus     ReloadStatus
 	validateOut      string
 	validateErr      error
 	reloadOut        string
 	reloadErr        error
+	reloadPending    bool
+	reloadDeadline   string
+	confirmOut       string
+	confirmErr       error
+	rollbackOut      string
+	rollbackErr      error
 	restartErr       error
 	nftPath          string
 	reloadCalls      int
+	confirmCalls     int
+	rollbackCalls    int
 	restartCalls     int
+	lastSafeArg      *bool
+	lastTimeoutArg   int
 	metrics          Metrics
 }
 
-func (s *stubSupervisor) EngineState() State      { return s.engine }
-func (s *stubSupervisor) HoneypotState() State    { return s.honeypot }
-func (s *stubSupervisor) CorrelatorState() State  { return s.correlator }
-func (s *stubSupervisor) EngineEnabled() bool     { return s.engineEnabled }
-func (s *stubSupervisor) HoneypotEnabled() bool   { return s.honeypotEnabled }
-func (s *stubSupervisor) AutoblockEnabled() bool  { return s.autoblockEnabled }
-func (s *stubSupervisor) NftPath() string         { return s.nftPath }
-func (s *stubSupervisor) Metrics() Metrics        { return s.metrics }
+func (s *stubSupervisor) EngineState() State       { return s.engine }
+func (s *stubSupervisor) HoneypotState() State     { return s.honeypot }
+func (s *stubSupervisor) CorrelatorState() State   { return s.correlator }
+func (s *stubSupervisor) EngineEnabled() bool      { return s.engineEnabled }
+func (s *stubSupervisor) HoneypotEnabled() bool    { return s.honeypotEnabled }
+func (s *stubSupervisor) AutoblockEnabled() bool   { return s.autoblockEnabled }
+func (s *stubSupervisor) Profile() string          { return s.profile }
+func (s *stubSupervisor) Fingerprint() string      { return s.fingerprint }
+func (s *stubSupervisor) ReloadStatus() ReloadStatus { return s.reloadStatus }
+func (s *stubSupervisor) NftPath() string          { return s.nftPath }
+func (s *stubSupervisor) Metrics() Metrics         { return s.metrics }
 func (s *stubSupervisor) Validate() (string, error) {
 	return s.validateOut, s.validateErr
 }
 func (s *stubSupervisor) Reload() (string, error) {
 	s.reloadCalls++
 	return s.reloadOut, s.reloadErr
+}
+func (s *stubSupervisor) ReloadWithOptions(safe *bool, confirmTimeout int) (ReloadResult, error) {
+	s.reloadCalls++
+	s.lastSafeArg = safe
+	s.lastTimeoutArg = confirmTimeout
+	return ReloadResult{
+		Output:              s.reloadOut,
+		PendingConfirmation: s.reloadPending,
+		ConfirmDeadline:     s.reloadDeadline,
+	}, s.reloadErr
+}
+func (s *stubSupervisor) ConfirmReload() (string, error) {
+	s.confirmCalls++
+	return s.confirmOut, s.confirmErr
+}
+func (s *stubSupervisor) Rollback() (string, error) {
+	s.rollbackCalls++
+	return s.rollbackOut, s.rollbackErr
 }
 func (s *stubSupervisor) RestartHoneypot() error {
 	s.restartCalls++
@@ -382,5 +416,127 @@ func TestMetricsEndpointJSONAndPrometheus(t *testing.T) {
 	handler.ServeHTTP(recMethod, reqMethod)
 	if recMethod.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("POST /metrics expected 405, got %d", recMethod.Code)
+	}
+}
+
+func TestSafeReloadConfirmRollbackAndHealthTelemetry(t *testing.T) {
+	sup := &stubSupervisor{
+		profile:          "server-edge",
+		fingerprint:      "deadbeef",
+		engineEnabled:    true,
+		engine:           State{Running: true, PID: 101},
+		nftPath:          writeStubNft(t, true),
+		reloadOut:        `{"status":"ok"}`,
+		reloadPending:    true,
+		reloadDeadline:   "2026-12-12T12:00:00Z",
+		confirmOut:       `{"confirmed":true}`,
+		rollbackOut:      `{"status":"ok"}`,
+		reloadStatus: ReloadStatus{
+			LastStatus:          "pending_confirmation",
+			PendingConfirmation: true,
+			ReloadCount:         2,
+			RollbackCount:       1,
+			EngineReloadCount:   3,
+			EngineLastReloadOK:  true,
+		},
+		metrics: Metrics{
+			PacketsInspected:    100,
+			AlertsEmitted:       10,
+			Drops:               4,
+			QueueOverruns:       1,
+			ActiveDenylistCount: 5,
+			DenylistMaxEntries:  5000,
+			KernelTablePresent:  true,
+			DefaultDeny:         true,
+			Reload: ReloadMetrics{
+				Total:               2,
+				Errors:              0,
+				Rollbacks:           1,
+				PendingConfirmation: true,
+				LastSuccess:         true,
+				EngineReloads:       3,
+			},
+		},
+	}
+	srv := &Server{
+		address:    DefaultAddress,
+		supervisor: sup,
+		authToken:  "srv-secret",
+	}
+	handler := srv.hostGuard(srv.routes())
+
+	// Mutating confirm and rollback require bearer token.
+	for _, path := range []string{"/policy/confirm", "/policy/rollback"} {
+		reqUnauth := httptest.NewRequest(http.MethodPost, path, nil)
+		reqUnauth.Host = DefaultAddress
+		recUnauth := httptest.NewRecorder()
+		handler.ServeHTTP(recUnauth, reqUnauth)
+		if recUnauth.Code != http.StatusUnauthorized {
+			t.Fatalf("POST %s without token expected 401, got %d", path, recUnauth.Code)
+		}
+	}
+
+	reqSafe := httptest.NewRequest(http.MethodPost, "/policy/reload?safe=true&confirm_timeout=45", nil)
+	reqSafe.Host = DefaultAddress
+	reqSafe.Header.Set("Authorization", "Bearer srv-secret")
+	recSafe := httptest.NewRecorder()
+	handler.ServeHTTP(recSafe, reqSafe)
+	if recSafe.Code != http.StatusOK {
+		t.Fatalf("POST /policy/reload?safe=true expected 200, got %d: %s", recSafe.Code, recSafe.Body.String())
+	}
+	if sup.lastSafeArg == nil || !*sup.lastSafeArg || sup.lastTimeoutArg != 45 {
+		t.Fatalf("expected safe=true timeout=45, got safe=%v timeout=%d", sup.lastSafeArg, sup.lastTimeoutArg)
+	}
+
+	reqConfirm := httptest.NewRequest(http.MethodPost, "/policy/confirm", nil)
+	reqConfirm.Host = DefaultAddress
+	reqConfirm.Header.Set("Authorization", "Bearer srv-secret")
+	recConfirm := httptest.NewRecorder()
+	handler.ServeHTTP(recConfirm, reqConfirm)
+	if recConfirm.Code != http.StatusOK || sup.confirmCalls != 1 {
+		t.Fatalf("POST /policy/confirm failed: code=%d calls=%d", recConfirm.Code, sup.confirmCalls)
+	}
+
+	reqRollback := httptest.NewRequest(http.MethodPost, "/policy/rollback", nil)
+	reqRollback.Host = DefaultAddress
+	reqRollback.Header.Set("Authorization", "Bearer srv-secret")
+	recRollback := httptest.NewRecorder()
+	handler.ServeHTTP(recRollback, reqRollback)
+	if recRollback.Code != http.StatusOK || sup.rollbackCalls != 1 {
+		t.Fatalf("POST /policy/rollback failed: code=%d calls=%d", recRollback.Code, sup.rollbackCalls)
+	}
+
+	reqHealth := httptest.NewRequest(http.MethodGet, "/health", nil)
+	reqHealth.Host = DefaultAddress
+	recHealth := httptest.NewRecorder()
+	handler.ServeHTTP(recHealth, reqHealth)
+	var h Health
+	if err := json.Unmarshal(recHealth.Body.Bytes(), &h); err != nil {
+		t.Fatal(err)
+	}
+	if h.Profile != "server-edge" || h.Fingerprint != "deadbeef" ||
+		h.Denylist.MaxEntries != 5000 || h.Counters.QueueOverruns != 1 ||
+		h.ReloadStatus.EngineReloadCount != 3 || !h.ReloadStatus.PendingConfirmation {
+		t.Fatalf("unexpected server /health payload: %+v", h)
+	}
+
+	reqProm := httptest.NewRequest(http.MethodGet, "/metrics?format=prometheus", nil)
+	reqProm.Host = DefaultAddress
+	recProm := httptest.NewRecorder()
+	handler.ServeHTTP(recProm, reqProm)
+	prom := recProm.Body.String()
+	for _, want := range []string{
+		"ravelin_queue_overruns_total 1",
+		"ravelin_denylist_max_entries 5000",
+		"ravelin_kernel_table_present 1",
+		"ravelin_default_deny 1",
+		"ravelin_policy_reloads_total 2",
+		"ravelin_policy_rollbacks_total 1",
+		"ravelin_policy_pending_confirmation 1",
+		"ravelin_engine_reloads_total 3",
+	} {
+		if !strings.Contains(prom, want) {
+			t.Fatalf("prometheus output missing %q:\n%s", want, prom)
+		}
 	}
 }

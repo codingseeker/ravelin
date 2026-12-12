@@ -56,12 +56,16 @@ type Manager struct {
 	honeypot   *Managed
 	correlator *Managed
 
-	watcher   *fsnotify.Watcher
-	stopCh    chan struct{}
-	stopOnce  sync.Once
-	applyMu   sync.Mutex
-	reconMu   sync.Mutex
-	lastApply atomic.Int64
+	watcher       *fsnotify.Watcher
+	stopCh        chan struct{}
+	stopOnce      sync.Once
+	applyMu       sync.Mutex
+	reconMu       sync.Mutex
+	lastApply     atomic.Int64
+	reloadMu      sync.Mutex
+	reloadState   api.ReloadStatus
+	rollbackTimer *time.Timer
+	rollbackGen   uint64
 }
 
 func backoff(cycle int) time.Duration {
@@ -323,6 +327,9 @@ func (m *Manager) engineCommand() (*exec.Cmd, error) {
 		"--alerts", cfg.Engine.AlertsPath,
 		"--max-queue-len", strconv.Itoa(cfg.Engine.MaxQueueLen),
 	}
+	if cfg.Engine.MaxAlertsBytes > 0 {
+		args = append(args, "--max-alerts-bytes", strconv.FormatInt(cfg.Engine.MaxAlertsBytes, 10))
+	}
 	if statsPath := m.engineStatsPath(); statsPath != "" {
 		args = append(args, "--stats", statsPath)
 	}
@@ -348,6 +355,18 @@ func (m *Manager) honeypotCommand() (*exec.Cmd, error) {
 		"--max-read-bytes", strconv.Itoa(cfg.Honeypot.MaxReadBytes),
 		"--rate-limit-count", strconv.Itoa(cfg.Honeypot.RateLimitCount),
 		"--rate-limit-window-seconds", strconv.Itoa(cfg.Honeypot.RateLimitWindowSeconds),
+	}
+	if cfg.Honeypot.Role != "" {
+		args = append(args, "--role", cfg.Honeypot.Role)
+	}
+	if cfg.Honeypot.CollisionPolicy != "" {
+		args = append(args, "--collision-policy", cfg.Honeypot.CollisionPolicy)
+	}
+	if cfg.Honeypot.MaxConnections > 0 {
+		args = append(args, "--max-connections", strconv.Itoa(cfg.Honeypot.MaxConnections))
+	}
+	if cfg.Honeypot.MaxLogBytes > 0 {
+		args = append(args, "--max-log-bytes", strconv.FormatInt(cfg.Honeypot.MaxLogBytes, 10))
 	}
 	cmd := exec.Command(m.pythonBin, args...)
 	cmd.Stdout = os.Stderr
@@ -397,6 +416,9 @@ func (m *Manager) correlatorCommand() (*exec.Cmd, error) {
 	}
 	if cfg.Autoblock.UDPWindowSeconds > 0 {
 		args = append(args, "--udp-window-seconds", strconv.Itoa(cfg.Autoblock.UDPWindowSeconds))
+	}
+	if cfg.Autoblock.MaxEventLogBytes > 0 {
+		args = append(args, "--max-event-log-bytes", strconv.FormatInt(cfg.Autoblock.MaxEventLogBytes, 10))
 	}
 	if cfg.Autoblock.RequireEstablished {
 		args = append(args, "--require-established")
@@ -459,6 +481,10 @@ func NewWithOptions(opts Options) (*Manager, error) {
 		pythonBin:   pythonBin,
 		nftPath:     nftPath,
 		stopCh:      make(chan struct{}),
+		reloadState: api.ReloadStatus{
+			LastStatus:         "idle",
+			EngineLastReloadOK: true,
+		},
 	}
 	manager.runtime.Store(&runtime)
 	if runtime.Engine.Enabled {
@@ -617,25 +643,37 @@ func (m *Manager) watchdog() {
 	}
 }
 
+func (m *Manager) rollbackPath() string {
+	if m.runtimePath != "" {
+		return filepath.Join(filepath.Dir(m.runtimePath), "rollback.json")
+	}
+	cfg := m.snapshot()
+	if cfg.Paths.RuntimeDir != "" {
+		return filepath.Join(cfg.Paths.RuntimeDir, "rollback.json")
+	}
+	return "/run/ravelin/rollback.json"
+}
+
 func (m *Manager) commandOptions() firewall.CommandOptions {
 	return firewall.CommandOptions{
-		PythonBin:   m.pythonBin,
-		ApplyScript: filepath.Join(m.pythonPath, "apply_rules.py"),
-		PolicyPath:  m.config,
-		RuntimePath: m.runtimePath,
-		NftPath:     m.nftPath,
-		Timeout:     applyTimeout,
+		PythonBin:    m.pythonBin,
+		ApplyScript:  filepath.Join(m.pythonPath, "apply_rules.py"),
+		PolicyPath:   m.config,
+		RuntimePath:  m.runtimePath,
+		NftPath:      m.nftPath,
+		RollbackFile: m.rollbackPath(),
+		Timeout:      applyTimeout,
 	}
 }
 
 func (m *Manager) apply(ctx context.Context) (string, error) {
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
-	return m.applyLocked(ctx)
+	return m.applyLocked(ctx, m.commandOptions())
 }
 
-func (m *Manager) applyLocked(ctx context.Context) (string, error) {
-	output, err := firewall.Apply(ctx, m.commandOptions())
+func (m *Manager) applyLocked(ctx context.Context, opts firewall.CommandOptions) (string, error) {
+	output, err := firewall.Apply(ctx, opts)
 	if err != nil {
 		return output, err
 	}
@@ -653,14 +691,182 @@ func (m *Manager) Validate() (string, error) {
 }
 
 func (m *Manager) Reload() (string, error) {
+	res, err := m.ReloadWithOptions(nil, 0)
+	return res.Output, err
+}
+
+func (m *Manager) cancelRollbackTimerLocked() {
+	if m.rollbackTimer != nil {
+		m.rollbackTimer.Stop()
+		m.rollbackTimer = nil
+	}
+}
+
+func (m *Manager) ReloadWithOptions(safe *bool, confirmTimeout int) (api.ReloadResult, error) {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), applyTimeout)
+	defer cancel()
+	opts := m.commandOptions()
+	if output, err := firewall.Validate(ctx, opts); err != nil {
+		m.reloadMu.Lock()
+		m.reloadState.ReloadErrors++
+		m.reloadState.LastStatus = "error"
+		m.reloadState.LastError = err.Error()
+		m.reloadState.LastReloadAt = time.Now().UTC().Format(time.RFC3339)
+		m.reloadMu.Unlock()
+		return api.ReloadResult{Output: output}, err
+	}
+
+	cfg := m.snapshot()
+	useSafe := cfg.Reload.SafeApply
+	if safe != nil {
+		useSafe = *safe
+	}
+	timeoutSec := cfg.Reload.ConfirmTimeoutSeconds
+	if confirmTimeout > 0 {
+		timeoutSec = confirmTimeout
+	}
+	if useSafe && timeoutSec <= 0 {
+		timeoutSec = 60
+	}
+
+	m.reloadMu.Lock()
+	m.cancelRollbackTimerLocked()
+	m.rollbackGen++
+	m.reloadState.PendingConfirmation = false
+	m.reloadState.ConfirmDeadline = ""
+	m.reloadMu.Unlock()
+
+	opts.SafeApply = useSafe
+	opts.ConfirmTimeout = timeoutSec
+
+	output, err := m.applyLocked(ctx, opts)
+	if err != nil {
+		m.reloadMu.Lock()
+		m.reloadState.ReloadErrors++
+		m.reloadState.LastStatus = "error"
+		m.reloadState.LastError = err.Error()
+		m.reloadState.LastReloadAt = time.Now().UTC().Format(time.RFC3339)
+		m.reloadMu.Unlock()
+		return api.ReloadResult{Output: output}, err
+	}
+
+	pending := false
+	deadlineStr := ""
+	if useSafe {
+		if _, statErr := os.Stat(m.rollbackPath()); statErr == nil {
+			pending = true
+			deadline := time.Now().UTC().Add(time.Duration(timeoutSec) * time.Second)
+			deadlineStr = deadline.Format(time.RFC3339)
+		}
+	}
+
+	m.reloadMu.Lock()
+	m.reloadState.ReloadCount++
+	m.reloadState.LastError = ""
+	m.reloadState.LastReloadAt = time.Now().UTC().Format(time.RFC3339)
+	if pending {
+		m.reloadState.LastStatus = "pending_confirmation"
+		m.reloadState.PendingConfirmation = true
+		m.reloadState.ConfirmDeadline = deadlineStr
+		gen := m.rollbackGen
+		m.rollbackTimer = time.AfterFunc(time.Duration(timeoutSec)*time.Second, func() {
+			m.autoRollbackIfUnconfirmed(gen)
+		})
+	} else {
+		m.reloadState.LastStatus = "ok"
+		m.reloadState.PendingConfirmation = false
+		m.reloadState.ConfirmDeadline = ""
+	}
+	m.reloadMu.Unlock()
+
+	return api.ReloadResult{
+		Output:              output,
+		PendingConfirmation: pending,
+		ConfirmDeadline:     deadlineStr,
+	}, nil
+}
+
+func (m *Manager) autoRollbackIfUnconfirmed(gen uint64) {
+	select {
+	case <-m.stopCh:
+		return
+	default:
+	}
+	m.reloadMu.Lock()
+	if m.rollbackGen != gen || !m.reloadState.PendingConfirmation {
+		m.reloadMu.Unlock()
+		return
+	}
+	m.reloadMu.Unlock()
+
+	fmt.Fprintf(os.Stderr, "ravelin safe-apply: confirmation timeout expired; rolling back\n")
+	if _, err := m.Rollback(); err != nil {
+		fmt.Fprintf(os.Stderr, "ravelin safe-apply: auto-rollback failed: %v\n", err)
+	}
+}
+
+func (m *Manager) ConfirmReload() (string, error) {
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), applyTimeout)
 	defer cancel()
-	if output, err := firewall.Validate(ctx, m.commandOptions()); err != nil {
+	output, err := firewall.Confirm(ctx, m.commandOptions())
+	m.reloadMu.Lock()
+	m.cancelRollbackTimerLocked()
+	m.rollbackGen++
+	m.reloadState.PendingConfirmation = false
+	m.reloadState.ConfirmDeadline = ""
+	if err != nil {
+		m.reloadState.LastStatus = "error"
+		m.reloadState.LastError = err.Error()
+	} else {
+		m.reloadState.LastStatus = "ok"
+		m.reloadState.LastError = ""
+	}
+	m.reloadMu.Unlock()
+	return output, err
+}
+
+func (m *Manager) Rollback() (string, error) {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), applyTimeout)
+	defer cancel()
+
+	m.reloadMu.Lock()
+	m.cancelRollbackTimerLocked()
+	m.rollbackGen++
+	m.reloadMu.Unlock()
+
+	output, err := firewall.Rollback(ctx, m.commandOptions())
+	if err != nil {
+		m.reloadMu.Lock()
+		m.reloadState.ReloadErrors++
+		m.reloadState.LastStatus = "error"
+		m.reloadState.LastError = err.Error()
+		m.reloadMu.Unlock()
 		return output, err
 	}
-	return m.applyLocked(ctx)
+	m.lastApply.Store(time.Now().UnixNano())
+	if recErr := m.reconcile(); recErr != nil {
+		m.reloadMu.Lock()
+		m.reloadState.ReloadErrors++
+		m.reloadState.LastStatus = "error"
+		m.reloadState.LastError = recErr.Error()
+		m.reloadMu.Unlock()
+		return output, recErr
+	}
+	m.reloadMu.Lock()
+	m.reloadState.PendingConfirmation = false
+	m.reloadState.ConfirmDeadline = ""
+	m.reloadState.LastStatus = "rolled_back"
+	m.reloadState.LastError = ""
+	m.reloadState.RollbackCount++
+	m.reloadMu.Unlock()
+	return output, nil
 }
 
 func (m *Manager) reconcile() error {
@@ -726,6 +932,10 @@ func (m *Manager) reconcile() error {
 
 func (m *Manager) Stop() {
 	m.stopOnce.Do(func() { close(m.stopCh) })
+	m.reloadMu.Lock()
+	m.cancelRollbackTimerLocked()
+	m.rollbackGen++
+	m.reloadMu.Unlock()
 	if m.watcher != nil {
 		_ = m.watcher.Close()
 	}
@@ -789,8 +999,33 @@ func (m *Manager) NftPath() string {
 	return m.nftPath
 }
 
+func (m *Manager) Profile() string {
+	profile := m.snapshot().Profile
+	if profile == "" {
+		return "standard"
+	}
+	return profile
+}
+
+func (m *Manager) Fingerprint() string {
+	return m.snapshot().Fingerprint
+}
+
 func (m *Manager) ReloadReport() runtimeconfig.Runtime {
 	return m.snapshot()
+}
+
+func (m *Manager) ReloadStatus() api.ReloadStatus {
+	m.reloadMu.Lock()
+	status := m.reloadState
+	m.reloadMu.Unlock()
+	if stats, ok := readEngineStats(m.engineStatsPath()); ok {
+		status.EngineReloadCount = stats.ReloadCount
+		status.EngineReloadErrors = stats.ReloadErrors
+		status.EngineLastReloadOK = stats.LastReloadOK
+		status.EngineLastReloadErr = stats.LastReloadError
+	}
+	return status
 }
 
 func (m *Manager) RestartHoneypot() error {
@@ -807,6 +1042,13 @@ type engineStatsDoc struct {
 	PacketsInspected uint64 `json:"packets_inspected"`
 	AlertsEmitted    uint64 `json:"alerts_emitted"`
 	PacketsDropped   uint64 `json:"packets_dropped"`
+	QueueOverruns    uint64 `json:"queue_overruns"`
+	RulesLoaded      uint64 `json:"rules_loaded"`
+	ReloadCount      uint64 `json:"reload_count"`
+	ReloadErrors     uint64 `json:"reload_errors"`
+	LastReloadOK     bool   `json:"last_reload_ok"`
+	LastReloadTS     int64  `json:"last_reload_ts"`
+	LastReloadError  string `json:"last_reload_error"`
 }
 
 type denylistDoc struct {
@@ -895,26 +1137,51 @@ func (m *Manager) Metrics() api.Metrics {
 	honeypotState := m.HoneypotState()
 	correlatorState := m.CorrelatorState()
 
-	var packetsInspected, alertsEmitted, drops uint64
+	var packetsInspected, alertsEmitted, drops, queueOverruns uint64
+	var engineReloads, engineReloadErrors uint64
 	if stats, ok := readEngineStats(m.engineStatsPath()); ok {
 		packetsInspected = stats.PacketsInspected
 		alertsEmitted = stats.AlertsEmitted
 		drops = stats.PacketsDropped
+		queueOverruns = stats.QueueOverruns
+		engineReloads = stats.ReloadCount
+		engineReloadErrors = stats.ReloadErrors
 	} else {
 		alertsEmitted, drops = countAlertsFile(cfg.Paths.Alerts)
 	}
+
+	m.reloadMu.Lock()
+	rel := m.reloadState
+	m.reloadMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	fwStatus := firewall.Check(ctx, m.nftPath)
 
 	activeDenylist := countActiveDenylist(cfg.Paths.Denylist, float64(time.Now().Unix()))
 	return api.Metrics{
 		PacketsInspected:    packetsInspected,
 		AlertsEmitted:       alertsEmitted,
 		Drops:               drops,
+		QueueOverruns:       queueOverruns,
 		ActiveDenylistCount: activeDenylist,
+		DenylistMaxEntries:  cfg.Autoblock.MaxEntries,
+		KernelTablePresent:  fwStatus.Present,
+		DefaultDeny:         fwStatus.DefaultDeny,
 		ChildRestarts: api.ChildRestarts{
 			Engine:    engineState.Restarts,
 			Honeypot:  honeypotState.Restarts,
 			Autoblock: correlatorState.Restarts,
 			Total:     engineState.Restarts + honeypotState.Restarts + correlatorState.Restarts,
+		},
+		Reload: api.ReloadMetrics{
+			Total:               rel.ReloadCount,
+			Errors:              rel.ReloadErrors,
+			Rollbacks:           rel.RollbackCount,
+			PendingConfirmation: rel.PendingConfirmation,
+			LastSuccess:         rel.LastStatus != "error",
+			EngineReloads:       engineReloads,
+			EngineReloadErrors:  engineReloadErrors,
 		},
 	}
 }

@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import errno
 import json
 import os
 import signal
@@ -7,6 +8,8 @@ import sys
 import time
 from collections import defaultdict, deque
 from datetime import datetime, timezone
+
+from .listeners import active_tcp_listeners, find_port_collisions
 
 
 def rfc3339_now():
@@ -43,26 +46,52 @@ def set_process_name(name):
 
 
 class Honeypot:
+    RATE_TABLE_CAP = 4096
+
     def __init__(self, bind, ports, log_path, banner, read_timeout,
-                 max_read, rate_limit, rate_window):
+                 max_read, rate_limit, rate_window,
+                 role="generic", collision_policy="fail",
+                 max_connections=128, max_log_bytes=50 * 1024 * 1024,
+                 listener_probe=None):
         self.bind = bind
-        self.ports = ports
+        self.ports = list(ports)
         self.log_path = log_path
         self.banner = banner
         self.read_timeout = read_timeout
         self.max_read = max_read
         self.rate_limit = rate_limit
         self.rate_window = rate_window
+        self.role = role
+        self.collision_policy = collision_policy
+        self.max_connections = max_connections
+        self.max_log_bytes = max_log_bytes
+        self.listener_probe = listener_probe or active_tcp_listeners
         self.rate = defaultdict(deque)
         self.servers = []
+        self.bound_ports = []
+        self.skipped_ports = []
         self.writers = set()
         self.tasks = set()
         self.stop_event = None
+
+    def _rotate_log_if_needed(self):
+        if not self.max_log_bytes or self.max_log_bytes <= 0:
+            return
+        try:
+            size = os.path.getsize(self.log_path)
+        except OSError:
+            return
+        if size >= self.max_log_bytes:
+            try:
+                os.replace(self.log_path, f"{self.log_path}.1")
+            except OSError:
+                pass
 
     def log_event(self, event):
         payload = {"ts": rfc3339_now()}
         payload.update(event)
         line = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        self._rotate_log_if_needed()
         with open(self.log_path, "a", encoding="utf-8") as handle:
             handle.write(line + "\n")
             handle.flush()
@@ -70,13 +99,21 @@ class Honeypot:
 
     def rate_limited(self, src_ip):
         now = time.monotonic()
-        if len(self.rate) > 4096:
+        if len(self.rate) >= self.RATE_TABLE_CAP:
             stale = [
                 ip for ip, entries in self.rate.items()
                 if ip != src_ip and (not entries or now - entries[-1] >= self.rate_window)
             ]
             for ip in stale:
                 del self.rate[ip]
+            if len(self.rate) >= self.RATE_TABLE_CAP and src_ip not in self.rate:
+                overflow = len(self.rate) - self.RATE_TABLE_CAP + 1
+                oldest = sorted(
+                    self.rate,
+                    key=lambda ip: self.rate[ip][-1] if self.rate[ip] else 0.0,
+                )[:overflow]
+                for ip in oldest:
+                    del self.rate[ip]
         window = self.rate[src_ip]
         while window and now - window[0] >= self.rate_window:
             window.popleft()
@@ -85,13 +122,46 @@ class Honeypot:
         window.append(now)
         return False
 
+    def resolve_ports(self):
+        """Partition configured ports into bindable vs active-listener collisions."""
+        listeners = self.listener_probe()
+        collisions = find_port_collisions(self.bind, self.ports, listeners)
+        colliding_map = dict(collisions)
+        bind_ports = []
+        skipped = []
+        for port in self.ports:
+            if port in colliding_map:
+                if self.collision_policy == "skip":
+                    skipped.append(port)
+                    sys.stderr.write(json.dumps({
+                        "event": "honeypot_port_collision",
+                        "role": self.role,
+                        "port": port,
+                        "existing_listener": colliding_map[port],
+                        "action": "skipped",
+                    }, sort_keys=True, separators=(",", ":")) + "\n")
+                    sys.stderr.flush()
+                    continue
+                raise RuntimeError(
+                    f"honeypot port {port} collides with active listener on {colliding_map[port]}"
+                )
+            bind_ports.append(port)
+        return bind_ports, skipped
+
     async def handle_client(self, reader, writer, dst_port):
         task = asyncio.current_task()
-        if task is not None:
-            self.tasks.add(task)
         peer = writer.get_extra_info("peername")
         src_ip = peer[0] if peer else "unknown"
         src_port = peer[1] if peer else 0
+        if self.max_connections > 0 and len(self.tasks) >= self.max_connections:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionError, OSError):
+                pass
+            return
+        if task is not None:
+            self.tasks.add(task)
         try:
             if self.rate_limited(src_ip):
                 self.log_event({"event": "rate_limited", "src_ip": src_ip})
@@ -114,6 +184,7 @@ class Honeypot:
                 "event": "connect",
                 "proto": "tcp",
                 "established": True,
+                "role": self.role,
                 "src_ip": src_ip,
                 "src_port": src_port,
                 "dst_port": dst_port,
@@ -139,17 +210,38 @@ class Honeypot:
                 loop.add_signal_handler(sig, self.stop_event.set)
             except (NotImplementedError, RuntimeError):
                 pass
-        for port in self.ports:
-            server = await asyncio.start_server(
-                lambda r, w, p=port: self.handle_client(r, w, p),
-                host=self.bind,
-                port=port,
-            )
+        candidate_ports, self.skipped_ports = self.resolve_ports()
+        self.bound_ports = []
+        for port in candidate_ports:
+            try:
+                server = await asyncio.start_server(
+                    lambda r, w, p=port: self.handle_client(r, w, p),
+                    host=self.bind,
+                    port=port,
+                )
+            except OSError as exc:
+                if exc.errno == errno.EADDRINUSE and self.collision_policy == "skip":
+                    self.skipped_ports.append(port)
+                    sys.stderr.write(json.dumps({
+                        "event": "honeypot_port_collision",
+                        "role": self.role,
+                        "port": port,
+                        "action": "skipped",
+                        "error": str(exc),
+                    }, sort_keys=True, separators=(",", ":")) + "\n")
+                    sys.stderr.flush()
+                    continue
+                raise
             self.servers.append(server)
+            self.bound_ports.append(port)
+
         sys.stderr.write(json.dumps({
             "event": "honeypot_start",
+            "role": self.role,
             "bind": self.bind,
-            "ports": self.ports,
+            "ports": self.bound_ports,
+            "skipped_ports": self.skipped_ports,
+            "collision_policy": self.collision_policy,
             "log": self.log_path,
         }, sort_keys=True, separators=(",", ":")) + "\n")
         sys.stderr.flush()

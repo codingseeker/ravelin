@@ -56,6 +56,8 @@ class CorrelatorConfig:
     require_established: bool = True
     udp_min_hits: int = 3
     udp_window_seconds: int = 60
+    admin_allow_cidrs: tuple = ()
+    max_event_log_bytes: int = 50 * 1024 * 1024
 
 
 class Correlator:
@@ -73,13 +75,31 @@ class Correlator:
         self.offsets = {}
         self.allowlist = tuple(
             ipaddress.ip_network(item) for item in config.allowlist)
+        self.admin_allow_cidrs = tuple(
+            ipaddress.ip_network(item) for item in config.admin_allow_cidrs)
         self._load_existing()
 
     def _load_existing(self):
         for entry in load_entries(
                 self.config.output_path, max_entries=self.config.max_entries):
-            if not self._skipped(entry.ip):
-                self.entries[entry.ip] = entry
+            if self._skipped(entry.ip):
+                self.dirty = True
+                continue
+            self.entries[entry.ip] = entry
+
+    def _rotate_event_log_if_needed(self):
+        limit = getattr(self.config, "max_event_log_bytes", 0)
+        if not limit or limit <= 0:
+            return
+        try:
+            size = os.path.getsize(self.config.event_log)
+        except OSError:
+            return
+        if size >= limit:
+            try:
+                os.replace(self.config.event_log, f"{self.config.event_log}.1")
+            except OSError:
+                pass
 
     def _write_event(self, event):
         payload = {"ts": rfc3339_now()}
@@ -87,6 +107,7 @@ class Correlator:
         line = json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
         try:
             ensure_parent(self.config.event_log)
+            self._rotate_event_log_if_needed()
             with open(self.config.event_log, "a", encoding="utf-8") as handle:
                 handle.write(line)
                 handle.flush()
@@ -106,6 +127,8 @@ class Correlator:
         except ValueError:
             return True
         if any(address in network for network in SKIP_NETWORKS):
+            return True
+        if any(address in network for network in self.admin_allow_cidrs):
             return True
         return any(address in network for network in self.allowlist)
 
@@ -218,13 +241,22 @@ class Correlator:
         if required_hits <= 1:
             return True
         cap = max(4096, self.config.max_entries * 4)
-        if len(self.hit_windows) > cap:
+        if len(self.hit_windows) >= cap:
             stale = [
                 key for key, (entries, win) in self.hit_windows.items()
                 if not entries or now - entries[-1] >= win
             ]
             for key in stale:
                 del self.hit_windows[key]
+            if len(self.hit_windows) >= cap:
+                # Hard-bound hit tracking memory under sustained unique-IP scan storms.
+                overflow = len(self.hit_windows) - cap + 1
+                oldest_keys = sorted(
+                    self.hit_windows,
+                    key=lambda k: self.hit_windows[k][0][-1] if self.hit_windows[k][0] else 0.0,
+                )[:overflow]
+                for key in oldest_keys:
+                    del self.hit_windows[key]
         key = (address, bucket)
         bucket_state = self.hit_windows.get(key)
         if bucket_state is None:

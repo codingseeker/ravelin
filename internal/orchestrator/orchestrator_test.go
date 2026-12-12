@@ -259,12 +259,147 @@ func TestManagerMetricsReadsStatsDenylistAndFallbackAlerts(t *testing.T) {
 
 	// With engine-stats.json present, Metrics uses engine counters directly.
 	if err := os.WriteFile(statsPath, []byte(
-		`{"packets_inspected":123,"alerts_emitted":4,"packets_dropped":2}`+"\n",
+		`{"packets_inspected":123,"alerts_emitted":4,"packets_dropped":2,"queue_overruns":5,"reload_count":3,"reload_errors":1,"last_reload_ok":false,"last_reload_error":"bad json"}`+"\n",
 	), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	m2 := manager.Metrics()
-	if m2.PacketsInspected != 123 || m2.AlertsEmitted != 4 || m2.Drops != 2 || m2.ActiveDenylistCount != 2 {
+	if m2.PacketsInspected != 123 || m2.AlertsEmitted != 4 || m2.Drops != 2 ||
+		m2.QueueOverruns != 5 || m2.ActiveDenylistCount != 2 ||
+		m2.Reload.EngineReloads != 3 || m2.Reload.EngineReloadErrors != 1 {
 		t.Fatalf("unexpected engine stats metrics: %+v", m2)
+	}
+	rs := manager.ReloadStatus()
+	if rs.EngineReloadCount != 3 || rs.EngineReloadErrors != 1 || rs.EngineLastReloadOK || rs.EngineLastReloadErr != "bad json" {
+		t.Fatalf("unexpected reload status: %+v", rs)
+	}
+}
+
+func TestServerCommandFlagsPropagateBoundedLimitsAndRole(t *testing.T) {
+	runtimePath := writeRuntime(t, func(c *runtimeconfig.Runtime) {
+		c.Engine.MaxAlertsBytes = 1048576
+		c.Honeypot.Role = "edge"
+		c.Honeypot.CollisionPolicy = "skip"
+		c.Honeypot.MaxConnections = 64
+		c.Honeypot.MaxLogBytes = 2097152
+		c.Autoblock.MaxEventLogBytes = 3145728
+	})
+	manager, err := New("/etc/ravelin/policy.yaml", runtimePath, "/nonexistent/engine", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	engCmd, err := manager.engineCommand()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(engCmd.Args, " "), "--max-alerts-bytes 1048576") {
+		t.Fatalf("engine command missing --max-alerts-bytes: %v", engCmd.Args)
+	}
+	hpCmd, err := manager.honeypotCommand()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hpJoined := strings.Join(hpCmd.Args, " ")
+	for _, want := range []string{
+		"--role edge",
+		"--collision-policy skip",
+		"--max-connections 64",
+		"--max-log-bytes 2097152",
+	} {
+		if !strings.Contains(hpJoined, want) {
+			t.Fatalf("honeypot command missing %q: %s", want, hpJoined)
+		}
+	}
+	corCmd, err := manager.correlatorCommand()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(corCmd.Args, " "), "--max-event-log-bytes 3145728") {
+		t.Fatalf("correlator command missing --max-event-log-bytes: %v", corCmd.Args)
+	}
+}
+
+func TestSafeApplyAutoRollbackAndConfirm(t *testing.T) {
+	tmp := t.TempDir()
+	pyDir := filepath.Join(tmp, "python")
+	if err := os.MkdirAll(pyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	actionsLog := filepath.Join(tmp, "actions.log")
+	rollbackFile := filepath.Join(tmp, "rollback.json")
+	runtimePath := writeRuntime(t, func(c *runtimeconfig.Runtime) {
+		c.Profile = "server-edge"
+		c.WatchdogSeconds = 0
+		c.Paths.RuntimeDir = tmp
+		c.Paths.Runtime = filepath.Join(tmp, "runtime.json")
+	})
+	// Copy runtime.json to tmp/runtime.json so rollbackPath() points into tmp.
+	rtBytes, err := os.ReadFile(runtimePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetRuntime := filepath.Join(tmp, "runtime.json")
+	if err := os.WriteFile(targetRuntime, rtBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stubApply := "#!/bin/sh\n" +
+		"echo \"$*\" >> " + actionsLog + "\n" +
+		"case \" $* \" in\n" +
+		"  *\" --validate \"*) echo '{\"ok\":true}'; exit 0 ;;\n" +
+		"  *\" --confirm \"*) rm -f " + rollbackFile + "; echo '{\"confirmed\":true}'; exit 0 ;;\n" +
+		"  *\" --rollback \"*) rm -f " + rollbackFile + "; echo '{\"status\":\"ok\"}'; exit 0 ;;\n" +
+		"  *\" --safe-apply \"*) echo '{}' > " + rollbackFile + "; echo '{\"status\":\"ok\"}'; exit 0 ;;\n" +
+		"  *) echo '{\"status\":\"ok\"}'; exit 0 ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(filepath.Join(pyDir, "apply_rules.py"), []byte(stubApply), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	manager, err := NewWithOptions(Options{
+		Config:      "/etc/ravelin/policy.yaml",
+		RuntimePath: targetRuntime,
+		EnginePath:  "/nonexistent/engine",
+		PythonPath:  pyDir,
+		PythonBin:   "/bin/sh",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.Stop)
+
+	safe := true
+	res, err := manager.ReloadWithOptions(&safe, 1)
+	if err != nil {
+		t.Fatalf("ReloadWithOptions failed: %v", err)
+	}
+	if !res.PendingConfirmation {
+		t.Fatalf("expected PendingConfirmation=true, got %+v", res)
+	}
+
+	// Wait for 1s auto-rollback timer to fire.
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if rs := manager.ReloadStatus(); !rs.PendingConfirmation && rs.RollbackCount == 1 && rs.LastStatus == "rolled_back" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	rs := manager.ReloadStatus()
+	if rs.PendingConfirmation || rs.RollbackCount != 1 || rs.LastStatus != "rolled_back" {
+		t.Fatalf("expected auto-rollback to complete, got %+v", rs)
+	}
+
+	// Second safe reload followed by ConfirmReload should not roll back.
+	res2, err := manager.ReloadWithOptions(&safe, 5)
+	if err != nil || !res2.PendingConfirmation {
+		t.Fatalf("second ReloadWithOptions failed: res=%+v err=%v", res2, err)
+	}
+	if _, err := manager.ConfirmReload(); err != nil {
+		t.Fatalf("ConfirmReload failed: %v", err)
+	}
+	rs2 := manager.ReloadStatus()
+	if rs2.PendingConfirmation || rs2.RollbackCount != 1 || rs2.LastStatus != "ok" {
+		t.Fatalf("expected confirmed state, got %+v", rs2)
 	}
 }

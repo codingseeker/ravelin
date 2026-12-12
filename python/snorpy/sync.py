@@ -1,12 +1,16 @@
 import fcntl
 import hashlib
+import ipaddress
+import json
 import os
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
 from . import nft
 from .denylist import load_ips
-from .errors import NftError
+from .errors import NftError, ValidationError
+from .listeners import active_ssh_connection
 from .rules import compile_rules, load_compiled_rules
 from .schema import load_policy
 from .util import atomic_write, ensure_parent, log_json, read_text_if_exists, stable_json
@@ -27,6 +31,10 @@ class ApplyOptions:
     dry_run: bool = False
     validate_only: bool = False
     panic_on_error: bool = True
+    safe_apply: bool = False
+    confirm_timeout: int = 0
+    rollback_path: str = None
+    preserve_active_ssh: bool = False
 
 
 @dataclass
@@ -56,14 +64,53 @@ def _effective_paths(policy, options):
     return paths
 
 
+def _filter_admin_cidrs(denylist, admin_allow_cidrs):
+    if not admin_allow_cidrs or not denylist:
+        return list(denylist)
+    admin_nets = [ipaddress.ip_network(item, strict=False) for item in admin_allow_cidrs]
+    filtered = []
+    for entry in denylist:
+        net = ipaddress.ip_network(entry, strict=False)
+        if any(net.version == admin.version and net.overlaps(admin) for admin in admin_nets):
+            continue
+        filtered.append(entry)
+    return filtered
+
+
+def _check_active_ssh_safety(policy, options):
+    if not (options.preserve_active_ssh or policy.reload.preserve_active_ssh):
+        return
+    ssh = active_ssh_connection()
+    if ssh is None:
+        return
+    client_ip, server_port = ssh
+    if server_port not in policy.allow_inbound_tcp:
+        raise ValidationError(
+            f"active SSH session port {server_port} is not in allow.inbound_tcp")
+    client_addr = ipaddress.ip_address(client_ip)
+    for cidr in policy.inline_drop:
+        net = ipaddress.ip_network(cidr, strict=False)
+        if client_addr.version == net.version and client_addr in net:
+            raise ValidationError(
+                f"active SSH client {client_ip} is blocked by inline_drop ({cidr})")
+
+
+def rollback_file_path(paths, options):
+    if options.rollback_path:
+        return options.rollback_path
+    return os.path.join(os.path.dirname(os.path.abspath(paths.runtime)), "rollback.json")
+
+
 def build_target(options, policy=None):
     if policy is None:
         policy = load_policy(options.policy_path)
     paths = _effective_paths(policy, options)
     policy = replace(policy, paths=paths)
+    _check_active_ssh_safety(policy, options)
     denylist = []
     if policy.autoblock.enabled:
-        denylist = load_ips(paths.denylist, limit=policy.autoblock.max_entries)
+        raw_denylist = load_ips(paths.denylist, limit=policy.autoblock.max_entries)
+        denylist = _filter_admin_cidrs(raw_denylist, policy.admin_allow_cidrs)
     rules = compile_rules(policy.rules)
     ruleset = nft.build_ruleset(policy, denylist)
     fingerprint_doc = policy.fingerprint_dict(rules, denylist)
@@ -253,6 +300,50 @@ def diff(options):
     }
 
 
+def _save_rollback_state(rb_path, snapshot, paths, target_fingerprint, confirm_timeout):
+    prev_ruleset = nft.snapshot_to_ruleset(snapshot.raw) if snapshot.present else None
+    payload = {
+        "version": 1,
+        "saved_at": time.time(),
+        "deadline": (time.time() + confirm_timeout) if confirm_timeout > 0 else None,
+        "target_fingerprint": target_fingerprint,
+        "table_present": bool(snapshot.present),
+        "ruleset": prev_ruleset,
+        "rules_text": read_text_if_exists(paths.rules),
+        "runtime_text": read_text_if_exists(paths.runtime),
+        "fingerprint_text": read_text_if_exists(paths.fingerprint),
+    }
+    atomic_write(rb_path, stable_json(payload, indent=2), mode=0o600)
+    return payload
+
+
+def _restore_outputs_from_rollback(paths, payload):
+    for file_path, key, mode in (
+        (paths.rules, "rules_text", 0o644),
+        (paths.runtime, "runtime_text", 0o644),
+        (paths.fingerprint, "fingerprint_text", 0o600),
+    ):
+        content = payload.get(key)
+        if content is not None:
+            atomic_write(file_path, content, mode=mode)
+        else:
+            try:
+                os.unlink(file_path)
+            except OSError:
+                pass
+
+
+def _verify_applied_table(nft_path):
+    after = nft.list_table(nft_path)
+    if not after.present:
+        raise NftError("post-apply verification failed: table inet ravelin missing")
+    policies = {item.get("name"): item.get("policy") for item in after.chains}
+    if policies.get("input") != "drop" or policies.get("forward") != "drop":
+        raise NftError(
+            "post-apply verification failed: input and forward chains must have policy drop")
+    return after
+
+
 def apply(options):
     initial = build_target(options)
     if options.validate_only:
@@ -283,14 +374,23 @@ def apply(options):
             return _report(
                 target, "skipped",
                 "outputs_restored" if written else "unchanged",
-                {"outputs_written": written})
+                {"outputs_written": written, "pending_confirmation": False})
 
         if kernel_match and not fingerprint_match:
             _write_outputs(target.paths, target)
             return _report(
                 target, "reconciled",
                 "kernel matches; metadata restored",
-                {"outputs_written": True})
+                {"outputs_written": True, "pending_confirmation": False})
+
+        rb_path = rollback_file_path(target.paths, options)
+        prev_ruleset = nft.snapshot_to_ruleset(snapshot.raw) if snapshot.present else None
+        rollback_saved = None
+        if options.safe_apply:
+            rollback_saved = _save_rollback_state(
+                rb_path, snapshot, target.paths, target.fingerprint,
+                options.confirm_timeout,
+            )
 
         if (snapshot.present
                 and nft.structural_state(snapshot_state)
@@ -299,17 +399,89 @@ def apply(options):
             if delta:
                 nft.apply_set_delta(options.nft_path, delta)
                 _write_outputs(target.paths, target)
-                return _report(
-                    target, "ok", "denylist_set_sync",
-                    {"set_delta": delta})
+                extra = {"set_delta": delta, "pending_confirmation": bool(options.safe_apply)}
+                if options.safe_apply:
+                    extra["rollback_path"] = rb_path
+                    extra["confirm_timeout"] = options.confirm_timeout
+                return _report(target, "ok", "denylist_set_sync", extra)
 
         try:
             nft.apply_batch(options.nft_path, target.ruleset, snapshot.present)
-        except NftError:
-            raise
+            _verify_applied_table(options.nft_path)
+        except NftError as exc:
+            if prev_ruleset and prev_ruleset.get("nftables"):
+                try:
+                    cur = nft.list_table(options.nft_path)
+                    nft.apply_batch(options.nft_path, prev_ruleset, cur.present)
+                except NftError:
+                    pass
+                if rollback_saved is not None:
+                    _restore_outputs_from_rollback(target.paths, rollback_saved)
+                    try:
+                        os.unlink(rb_path)
+                    except OSError:
+                        pass
+            raise NftError(f"{exc} (rolled back to previous table)") from exc
+
         _write_outputs(target.paths, target)
         reason = "kernel_drift" if snapshot.present else "table_missing"
-        return _report(target, "ok", reason)
+        extra = {"pending_confirmation": bool(options.safe_apply)}
+        if options.safe_apply:
+            extra["rollback_path"] = rb_path
+            extra["confirm_timeout"] = options.confirm_timeout
+        return _report(target, "ok", reason, extra)
+
+
+def confirm_apply(options):
+    policy = load_policy(options.policy_path)
+    paths = _effective_paths(policy, options)
+    with exclusive_lock(paths.lock):
+        rb_path = rollback_file_path(paths, options)
+        existed = os.path.exists(rb_path)
+        if existed:
+            os.unlink(rb_path)
+        return {
+            "event": "confirm",
+            "status": "ok",
+            "confirmed": existed,
+            "rollback_path": rb_path,
+        }
+
+
+def rollback_apply(options):
+    policy = load_policy(options.policy_path)
+    paths = _effective_paths(policy, options)
+    with exclusive_lock(paths.lock):
+        rb_path = rollback_file_path(paths, options)
+        raw = read_text_if_exists(rb_path)
+        if not raw:
+            return {
+                "event": "rollback",
+                "status": "skipped",
+                "reason": "no pending rollback snapshot",
+                "rollback_path": rb_path,
+            }
+        try:
+            payload = json.loads(raw)
+        except ValueError as exc:
+            raise NftError(f"corrupt rollback snapshot {rb_path}: {exc}") from exc
+        current = nft.list_table(options.nft_path)
+        if payload.get("table_present") and payload.get("ruleset"):
+            nft.apply_batch(options.nft_path, payload["ruleset"], current.present)
+        elif not payload.get("table_present") and current.present:
+            nft.apply_batch(options.nft_path, {"nftables": []}, True)
+        _restore_outputs_from_rollback(paths, payload)
+        try:
+            os.unlink(rb_path)
+        except OSError:
+            pass
+        return {
+            "event": "rollback",
+            "status": "ok",
+            "reason": "restored previous ruleset",
+            "table_present": bool(payload.get("table_present")),
+            "rollback_path": rb_path,
+        }
 
 
 def panic_if_needed(nft_path="nft"):

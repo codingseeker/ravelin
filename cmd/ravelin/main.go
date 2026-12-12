@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -16,6 +18,49 @@ import (
 	"github.com/codingseeker/ravelin/internal/firewall"
 	"github.com/codingseeker/ravelin/internal/orchestrator"
 )
+
+func sdNotify(state string) {
+	socketPath := os.Getenv("NOTIFY_SOCKET")
+	if socketPath == "" {
+		return
+	}
+	if strings.HasPrefix(socketPath, "@") {
+		socketPath = "\x00" + socketPath[1:]
+	}
+	conn, err := net.DialUnix("unixgram", nil, &net.UnixAddr{Name: socketPath, Net: "unixgram"})
+	if err != nil {
+		return
+	}
+	defer func() { _ = conn.Close() }()
+	_, _ = conn.Write([]byte(state))
+}
+
+func startSystemdWatchdog(stopCh <-chan struct{}) {
+	raw := os.Getenv("WATCHDOG_USEC")
+	if raw == "" || os.Getenv("NOTIFY_SOCKET") == "" {
+		return
+	}
+	usec, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || usec <= 0 {
+		return
+	}
+	interval := time.Duration(usec) * time.Microsecond / 2
+	if interval < 500*time.Millisecond {
+		interval = 500 * time.Millisecond
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				sdNotify("WATCHDOG=1")
+			}
+		}
+	}()
+}
 
 type startupLog struct {
 	Event        string `json:"event"`
@@ -136,9 +181,15 @@ func main() {
 	}
 	fmt.Fprintln(os.Stderr, string(line))
 
+	wdStop := make(chan struct{})
+	sdNotify("READY=1")
+	startSystemdWatchdog(wdStop)
+
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT)
 	<-signals
+	sdNotify("STOPPING=1")
+	close(wdStop)
 	_ = server.Close()
 	manager.Stop()
 	os.Exit(0)

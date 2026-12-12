@@ -1,12 +1,22 @@
 import argparse
+import os
+import select
 import sys
+import time
 
 from . import __version__
 from .correlate import Correlator, CorrelatorConfig
 from .errors import NftError, SnorpyError, ValidationError
 from .honeypot import Honeypot, check_log_path, set_process_name
-from .schema import load_policy
-from .sync import ApplyOptions, apply, diff, report_validation_error
+from .schema import DEFAULT_MAX_LOG_BYTES, load_policy
+from .sync import (
+    ApplyOptions,
+    apply,
+    confirm_apply,
+    diff,
+    report_validation_error,
+    rollback_apply,
+)
 from .util import log_json, stable_json
 
 
@@ -29,6 +39,16 @@ def parse_apply_args(argv=None):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--validate", action="store_true")
     parser.add_argument("--no-panic", action="store_true")
+    parser.add_argument("--safe-apply", action="store_true")
+    parser.add_argument("--confirm-timeout", type=int, default=60)
+    parser.add_argument("--rollback-file", default=None)
+    parser.add_argument("--preserve-active-ssh", action="store_true")
+    parser.add_argument("--wait", action="store_true",
+                        help="wait for confirmation or auto-rollback on timeout")
+    parser.add_argument("--confirm", action="store_true",
+                        help="confirm a pending safe-apply reload")
+    parser.add_argument("--rollback", action="store_true",
+                        help="roll back to the saved pre-reload ruleset")
     parser.add_argument("--version", action="version", version=__version__)
     return parser.parse_args(argv)
 
@@ -49,13 +69,61 @@ def _options_from_args(args, **extra):
     )
 
 
+def _wait_for_confirmation(options, timeout_seconds):
+    deadline = time.monotonic() + max(1, timeout_seconds)
+    rb_path = options.rollback_path
+    sys.stderr.write(
+        f"safe-apply active: press Enter or run 'confirm' within "
+        f"{timeout_seconds}s to keep changes...\n")
+    sys.stderr.flush()
+    while time.monotonic() < deadline:
+        if rb_path and not os.path.exists(rb_path):
+            log_json({"event": "confirm", "status": "ok", "via": "external"})
+            return 0
+        if sys.stdin and not sys.stdin.closed:
+            try:
+                ready, _, _ = select.select([sys.stdin], [], [], 0.5)
+            except (OSError, ValueError):
+                ready = []
+                time.sleep(0.5)
+            if ready:
+                line = sys.stdin.readline()
+                if line:
+                    report = confirm_apply(options)
+                    log_json(report)
+                    return 0
+        else:
+            time.sleep(0.5)
+    report = rollback_apply(options)
+    log_json(report)
+    return 4
+
+
 def main_apply(argv=None):
     args = parse_apply_args(argv)
+    if args.confirm and args.rollback:
+        sys.stderr.write("apply: use only one of --confirm or --rollback\n")
+        return 2
+    if args.confirm:
+        return main_confirm(["--policy", args.policy, "--nft", args.nft]
+                            + (["--runtime", args.runtime] if args.runtime else [])
+                            + (["--lock", args.lock] if args.lock else [])
+                            + (["--rollback-file", args.rollback_file] if args.rollback_file else []))
+    if args.rollback:
+        return main_rollback(["--policy", args.policy, "--nft", args.nft]
+                             + (["--runtime", args.runtime] if args.runtime else [])
+                             + (["--lock", args.lock] if args.lock else [])
+                             + (["--rollback-file", args.rollback_file] if args.rollback_file else []))
+
     options = _options_from_args(
         args,
         dry_run=args.dry_run,
         validate_only=args.validate,
         panic_on_error=not args.no_panic,
+        safe_apply=args.safe_apply,
+        confirm_timeout=max(0, args.confirm_timeout),
+        rollback_path=args.rollback_file,
+        preserve_active_ssh=args.preserve_active_ssh,
     )
     try:
         report = apply(options)
@@ -88,6 +156,43 @@ def main_apply(argv=None):
     if args.dry_run:
         sys.stdout.write(stable_json(report.get("ruleset", {}), indent=2))
         return 0
+    log_json(report)
+    if args.wait and report.get("pending_confirmation"):
+        wait_options = _options_from_args(
+            args,
+            rollback_path=report.get("rollback_path") or args.rollback_file,
+        )
+        return _wait_for_confirmation(wait_options, args.confirm_timeout)
+    return 0
+
+
+def parse_confirm_or_rollback_args(argv=None, description=""):
+    parser = argparse.ArgumentParser(description=description)
+    _add_path_args(parser)
+    parser.add_argument("--rollback-file", default=None)
+    return parser.parse_args(argv)
+
+
+def main_confirm(argv=None):
+    args = parse_confirm_or_rollback_args(argv, "confirm a pending safe-apply reload")
+    options = _options_from_args(args, rollback_path=args.rollback_file)
+    try:
+        report = confirm_apply(options)
+    except (SnorpyError, OSError) as exc:
+        log_json({"event": "confirm", "status": "error", "reason": str(exc)})
+        return 3
+    log_json(report)
+    return 0
+
+
+def main_rollback(argv=None):
+    args = parse_confirm_or_rollback_args(argv, "rollback to saved pre-reload ruleset")
+    options = _options_from_args(args, rollback_path=args.rollback_file)
+    try:
+        report = rollback_apply(options)
+    except (SnorpyError, OSError) as exc:
+        log_json({"event": "rollback", "status": "error", "reason": str(exc)})
+        return 3
     log_json(report)
     return 0
 
@@ -199,6 +304,10 @@ def parse_honeypot_args(argv=None):
     parser.add_argument("--max-read-bytes", type=int, default=512)
     parser.add_argument("--rate-limit-count", type=int, default=10)
     parser.add_argument("--rate-limit-window-seconds", type=int, default=60)
+    parser.add_argument("--role", default="generic")
+    parser.add_argument("--collision-policy", choices=("fail", "skip"), default="fail")
+    parser.add_argument("--max-connections", type=int, default=128)
+    parser.add_argument("--max-log-bytes", type=int, default=DEFAULT_MAX_LOG_BYTES)
     return parser.parse_args(argv)
 
 
@@ -209,6 +318,9 @@ def main_honeypot(argv=None):
         return 2
     if args.rate_limit_count <= 0 or args.rate_limit_window_seconds <= 0:
         sys.stderr.write("honeypot: rate limits must be positive\n")
+        return 2
+    if args.max_connections <= 0 or args.max_log_bytes <= 0:
+        sys.stderr.write("honeypot: max connections and max log bytes must be positive\n")
         return 2
     if not check_log_path(args.log):
         return 2
@@ -225,12 +337,19 @@ def main_honeypot(argv=None):
         max_read=args.max_read_bytes,
         rate_limit=args.rate_limit_count,
         rate_window=float(args.rate_limit_window_seconds),
+        role=args.role,
+        collision_policy=args.collision_policy,
+        max_connections=args.max_connections,
+        max_log_bytes=args.max_log_bytes,
     )
     try:
         import asyncio
         asyncio.run(service.run())
     except KeyboardInterrupt:
         return 0
+    except RuntimeError as exc:
+        log_json({"event": "honeypot_error", "role": args.role, "reason": str(exc)})
+        return 1
     return 0
 
 
@@ -254,6 +373,7 @@ def parse_correlate_args(argv=None):
     )
     parser.add_argument("--udp-min-hits", type=int, default=None)
     parser.add_argument("--udp-window-seconds", type=int, default=None)
+    parser.add_argument("--max-event-log-bytes", type=int, default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--no-apply", action="store_true")
     parser.add_argument("--apply-interval", type=float, default=5.0)
@@ -294,13 +414,19 @@ def main_correlate(argv=None):
         if args.require_established is not None
         else policy.autoblock.require_established
     )
+    max_event_log_bytes = (
+        args.max_event_log_bytes
+        if args.max_event_log_bytes is not None
+        else policy.autoblock.max_event_log_bytes
+    )
     if (ttl <= 0 or max_entries <= 0 or args.apply_interval <= 0
             or min_hits <= 0 or hit_window <= 0
-            or udp_min_hits <= 0 or udp_window <= 0):
+            or udp_min_hits <= 0 or udp_window <= 0
+            or max_event_log_bytes <= 0):
         log_json({
             "event": "correlator_start",
             "status": "validation_error",
-            "reason": "ttl, max, hit thresholds, windows, and apply interval must be positive",
+            "reason": "ttl, max, hit thresholds, windows, log cap, and apply interval must be positive",
         })
         return 1
     sources = policy.autoblock.sources
@@ -346,6 +472,8 @@ def main_correlate(argv=None):
         require_established=require_established,
         udp_min_hits=udp_min_hits,
         udp_window_seconds=udp_window,
+        admin_allow_cidrs=policy.admin_allow_cidrs,
+        max_event_log_bytes=max_event_log_bytes,
     )
     return Correlator(config).run()
 
@@ -354,7 +482,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="snorpy control plane")
     parser.add_argument(
         "command",
-        choices=("apply", "validate", "diff", "honeypot", "correlate"),
+        choices=("apply", "validate", "diff", "confirm", "rollback", "honeypot", "correlate"),
     )
     args, rest = parser.parse_known_args(argv)
     if args.command == "apply":
@@ -363,6 +491,10 @@ def main(argv=None):
         return main_validate(rest)
     if args.command == "diff":
         return main_diff(rest)
+    if args.command == "confirm":
+        return main_confirm(rest)
+    if args.command == "rollback":
+        return main_rollback(rest)
     if args.command == "honeypot":
         return main_honeypot(rest)
     return main_correlate(rest)

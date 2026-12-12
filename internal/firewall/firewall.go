@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -72,13 +73,16 @@ func Check(ctx context.Context, nftPath string) Status {
 }
 
 type CommandOptions struct {
-	PythonBin   string
-	ApplyScript string
-	PolicyPath  string
-	RuntimePath string
-	LockPath    string
-	NftPath     string
-	Timeout     time.Duration
+	PythonBin      string
+	ApplyScript    string
+	PolicyPath     string
+	RuntimePath    string
+	LockPath       string
+	NftPath        string
+	RollbackFile   string
+	SafeApply      bool
+	ConfirmTimeout int
+	Timeout        time.Duration
 }
 
 func run(ctx context.Context, options CommandOptions, extra ...string) (string, error) {
@@ -91,6 +95,15 @@ func run(ctx context.Context, options CommandOptions, extra ...string) (string, 
 	}
 	if options.NftPath != "" {
 		args = append(args, "--nft", options.NftPath)
+	}
+	if options.RollbackFile != "" {
+		args = append(args, "--rollback-file", options.RollbackFile)
+	}
+	if options.SafeApply {
+		args = append(args, "--safe-apply")
+		if options.ConfirmTimeout > 0 {
+			args = append(args, "--confirm-timeout", strconv.Itoa(options.ConfirmTimeout))
+		}
 	}
 	args = append(args, extra...)
 	timeout := options.Timeout
@@ -119,5 +132,16 @@ func Apply(ctx context.Context, options CommandOptions) (string, error) {
 }
 
 func Validate(ctx context.Context, options CommandOptions) (string, error) {
+	options.SafeApply = false
 	return run(ctx, options, "--validate")
+}
+
+func Confirm(ctx context.Context, options CommandOptions) (string, error) {
+	options.SafeApply = false
+	return run(ctx, options, "--confirm")
+}
+
+func Rollback(ctx context.Context, options CommandOptions) (string, error) {
+	options.SafeApply = false
+	return run(ctx, options, "--rollback")
 }
