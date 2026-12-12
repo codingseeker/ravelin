@@ -72,16 +72,45 @@ def require_list(value, context):
     return value
 
 
+def strip_ip_zone(value):
+    text = value.strip()
+    if "/" in text:
+        host, sep, prefix = text.partition("/")
+        return f"{host.split('%', 1)[0]}{sep}{prefix}"
+    return text.split("%", 1)[0]
+
+
+def canonical_ip_address(value):
+    if not isinstance(value, str):
+        raise ValueError("IP address must be a string")
+    addr = ipaddress.ip_address(strip_ip_zone(value))
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def canonical_ip_network(value):
+    if not isinstance(value, str):
+        raise ValueError("IP network must be a string")
+    net = ipaddress.ip_network(strip_ip_zone(value), strict=False)
+    if net.version == 6 and net.prefixlen > 96 and net.network_address.ipv4_mapped is not None:
+        return ipaddress.ip_network(
+            f"{net.network_address.ipv4_mapped}/{net.prefixlen - 96}",
+            strict=False,
+        )
+    return net
+
+
 def ip_address(value, context):
     try:
-        return ipaddress.ip_address(value)
+        return canonical_ip_address(value)
     except (TypeError, ValueError) as exc:
         raise ValidationError(f"{context} must be a valid IP address: {value}") from exc
 
 
 def ip_network(value, context):
     try:
-        return ipaddress.ip_network(value, strict=False)
+        return canonical_ip_network(value)
     except (TypeError, ValueError) as exc:
         raise ValidationError(f"{context} must be a valid IP or CIDR: {value}") from exc
 

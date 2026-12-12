@@ -189,3 +189,34 @@ sudo systemctl enable --now nftables ravelin
 The `inspect` input chain at priority `-10` carries the bypass queue. The
 `input` input chain at priority `0` carries the default-deny policy and all
 allow rules. Engine death therefore fails open only at inspection.
+
+## Server role profiles
+
+Three starter profiles ship under `/opt/ravelin/profiles/` (pass
+`--profile <name>` to `scripts/install.sh`):
+
+| Profile | Typical Role | Open `inbound_tcp` | Decoy Ports (`collision_policy: skip`) |
+|---|---|---|---|
+| `edge-web` | Public TLS/reverse-proxy edge | `22`, `80`, `443` | `2222` (`openssh`/http alt), `8080` (`http`) |
+| `app-node` | Internal API/app worker (`10/8`, `172.16/12`, `192.168/16` admin-allowed) | `22`, `8080` | `2222`, `6379` (`redis`) |
+| `bastion` | Dedicated SSH jump host (`min_hits: 1`) | `22` | `2222` (`openssh`) |
+
+Always populate `admin_allow_cidrs` (for `edge-web` and `bastion`) and keep SSH
+(default `22`, or your custom `sshd` port) in both `protected_ports.tcp` and
+`allow.inbound_tcp`.
+
+## Server lockout recovery
+
+- **Staged reloads (`--revert-after` / `safe_apply`):** Prefer
+  `curl -X POST 'http://127.0.0.1:9191/policy/reload?safe=true&confirm_timeout=60'`
+  or `sudo python3 /opt/ravelin/python/apply_rules.py --policy /etc/ravelin/policy.yaml --revert-after 60`.
+  If connectivity stays healthy, run `POST /policy/confirm` or
+  `apply_rules.py --confirm`; otherwise Ravelin automatically restores the
+  pre-reload ruleset from `/run/ravelin/rollback.json` when the timer expires
+  (including across `ravelin.service` restarts).
+- **Manual rollback via API or CLI (from an existing session or OOB console):**
+  `curl -X POST http://127.0.0.1:9191/policy/rollback` or
+  `sudo python3 /opt/ravelin/python/apply_rules.py --policy /etc/ravelin/policy.yaml --rollback`.
+- **Emergency host console / IPMI / serial recovery:**
+  1. Fix `/etc/ravelin/policy.yaml` (verify with `python3 /opt/ravelin/python/validate.py --policy /etc/ravelin/policy.yaml`) and run `sudo systemctl restart ravelin`.
+  2. If locked out with no valid backup policy yet, clear Ravelin's table temporarily (`sudo nft delete table inet ravelin && sudo systemctl stop ravelin`), restore SSH/admin rules, then restart `ravelin`.

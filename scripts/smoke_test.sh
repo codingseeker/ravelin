@@ -389,8 +389,14 @@ if ! jq -e 'has("packets_inspected") and has("alerts_emitted") and has("drops") 
 fi
 pass "GET /metrics returns structured counters"
 
-# Verify server-edge profile with admin_allow_cidrs, protected_ports, and safe-apply confirm.
-python3 - "$REPO_ROOT/profiles/server-edge.yaml" "$SMOKE_POLICY" "$SMOKE_RUN_DIR" \
+# Validate active server profiles and verify edge-web with admin_allow_cidrs, protected_ports, and safe-apply confirm.
+for active_profile in edge-web app-node bastion; do
+    if ! python3 "$PY_VALIDATE" --policy "$REPO_ROOT/profiles/$active_profile.yaml" >/dev/null 2>&1; then
+        fail "server profile safe-apply reload and confirm" "active profile validation failed: profiles/$active_profile.yaml"
+    fi
+done
+
+python3 - "$REPO_ROOT/profiles/edge-web.yaml" "$SMOKE_POLICY" "$SMOKE_RUN_DIR" \
     "$SMOKE_LOG_DIR" "$SMOKE_RULES_FILE" "$SMOKE_QUEUE" "$SMOKE_HONEYPOT_PORT" <<'PY'
 import sys
 import yaml
@@ -398,11 +404,19 @@ import yaml
 source, target, run_dir, log_dir, rules_file, queue_num, hp_port = sys.argv[1:]
 with open(source, encoding="utf-8") as handle:
     doc = yaml.safe_load(handle)
+hp_port_int = int(hp_port)
 doc["admin_allow_cidrs"] = ["198.51.100.0/24"]
 doc["protected_ports"] = {"tcp": [22], "udp": []}
+doc.setdefault("allow", {})
+inbound_tcp = [int(p) for p in (doc["allow"].get("inbound_tcp") or []) if int(p) != hp_port_int]
+if 22 not in inbound_tcp:
+    inbound_tcp.insert(0, 22)
+doc["allow"]["inbound_tcp"] = inbound_tcp
+doc.setdefault("engine", {})
 doc["engine"]["queue_num"] = int(queue_num)
 doc["watchdog_seconds"] = 2
-doc["honeypot"]["ports"] = [int(hp_port)]
+doc.setdefault("honeypot", {})
+doc["honeypot"]["ports"] = [hp_port_int]
 doc["rule_files"] = [rules_file]
 doc["paths"] = {
     "runtime_dir": run_dir,

@@ -14,7 +14,15 @@ from .listeners import active_ssh_connection
 from .preflight import run_preflight
 from .rules import compile_rules, load_compiled_rules
 from .schema import load_policy
-from .util import atomic_write, ensure_parent, log_json, read_text_if_exists, stable_json
+from .util import (
+    atomic_write,
+    canonical_ip_address,
+    canonical_ip_network,
+    ensure_parent,
+    log_json,
+    read_text_if_exists,
+    stable_json,
+)
 
 
 @dataclass
@@ -66,35 +74,82 @@ def _effective_paths(policy, options):
     return paths
 
 
-def _filter_admin_cidrs(denylist, admin_allow_cidrs):
-    if not admin_allow_cidrs or not denylist:
+def _filter_admin_cidrs(denylist, admin_allow_cidrs, extra_allow_cidrs=None):
+    combined = list(admin_allow_cidrs or ()) + list(extra_allow_cidrs or ())
+    if not combined or not denylist:
         return list(denylist)
-    admin_nets = [ipaddress.ip_network(item, strict=False) for item in admin_allow_cidrs]
+    admin_nets = []
+    for item in combined:
+        try:
+            admin_nets.append(canonical_ip_network(item))
+        except ValueError:
+            continue
     filtered = []
     for entry in denylist:
-        net = ipaddress.ip_network(entry, strict=False)
+        try:
+            net = canonical_ip_network(entry)
+        except ValueError:
+            continue
         if any(net.version == admin.version and net.overlaps(admin) for admin in admin_nets):
             continue
-        filtered.append(entry)
+        filtered.append(str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net))
     return filtered
+
+
+def _rule_targets_port(rule, port):
+    if not rule.dport:
+        return True
+    for item in rule.dport:
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            if item[0] <= port <= item[1]:
+                return True
+        elif item == port:
+            return True
+    return False
 
 
 def _check_active_ssh_safety(policy, options):
     if not (options.preserve_active_ssh or policy.reload.preserve_active_ssh):
-        return
+        return None
     ssh = active_ssh_connection()
     if ssh is None:
-        return
+        return None
     client_ip, server_port = ssh
     if server_port not in policy.allow_inbound_tcp:
         raise ValidationError(
             f"active SSH session port {server_port} is not in allow.inbound_tcp")
-    client_addr = ipaddress.ip_address(client_ip)
+    client_addr = canonical_ip_address(client_ip)
     for cidr in policy.inline_drop:
-        net = ipaddress.ip_network(cidr, strict=False)
+        net = canonical_ip_network(cidr)
         if client_addr.version == net.version and client_addr in net:
             raise ValidationError(
                 f"active SSH client {client_ip} is blocked by inline_drop ({cidr})")
+    for rule in getattr(policy, "rules", ()):
+        if getattr(rule, "action", None) not in ("drop", "block"):
+            continue
+        if getattr(rule, "proto", None) not in ("tcp", "any"):
+            continue
+        if not _rule_targets_port(rule, server_port):
+            continue
+        src = getattr(rule, "src", None)
+        if src:
+            for cidr in src:
+                net = canonical_ip_network(cidr)
+                if client_addr.version == net.version and client_addr in net:
+                    raise ValidationError(
+                        f"active SSH client {client_ip} on port {server_port} "
+                        f"is blocked by rule sid {rule.sid}")
+        else:
+            has_dpi = bool(
+                getattr(rule, "payload", None)
+                or getattr(rule, "contents", None)
+                or getattr(rule, "pcre", None)
+            )
+            if not has_dpi:
+                raise ValidationError(
+                    f"active SSH session port {server_port} is blocked by "
+                    f"rule sid {rule.sid}")
+    return client_ip, server_port
 
 
 def rollback_file_path(paths, options):
@@ -108,11 +163,16 @@ def build_target(options, policy=None):
         policy = load_policy(options.policy_path)
     paths = _effective_paths(policy, options)
     policy = replace(policy, paths=paths)
-    _check_active_ssh_safety(policy, options)
+    active_ssh = _check_active_ssh_safety(policy, options)
     denylist = []
     if policy.autoblock.enabled:
         raw_denylist = load_ips(paths.denylist, limit=policy.autoblock.max_entries)
-        denylist = _filter_admin_cidrs(raw_denylist, policy.admin_allow_cidrs)
+        extra_allow = [active_ssh[0]] if active_ssh is not None else None
+        denylist = _filter_admin_cidrs(
+            raw_denylist,
+            policy.admin_allow_cidrs,
+            extra_allow_cidrs=extra_allow,
+        )
     rules = compile_rules(policy.rules)
     ruleset = nft.build_ruleset(policy, denylist)
     fingerprint_doc = policy.fingerprint_dict(rules, denylist)
@@ -202,6 +262,8 @@ def _validation_report(target, nft_path="nft"):
         "preflight": {
             "socket_conflicts": pf["socket_conflicts"],
             "firewall_managers": pf["firewall_managers"],
+            "blockers": pf.get("blockers", []),
+            "warnings": pf.get("warnings", []),
             "errors": pf["errors"],
         },
     }
@@ -380,12 +442,14 @@ def apply(options):
 
     if options.strict_preflight:
         pf = run_preflight(initial.policy, nft_path=options.nft_path)
-        if pf["errors"] or pf["firewall_managers"]:
-            reasons = pf["errors"] + [
-                f"conflicting firewall manager: {m['manager']}"
-                for m in pf["firewall_managers"]
-            ]
-            raise ValidationError("pre-flight failed: " + "; ".join(reasons))
+        blockers = list(pf.get("blockers", []))
+        if not blockers:
+            blockers.extend(pf.get("errors", []))
+            for manager in pf.get("firewall_managers", []):
+                if manager.get("severity", "blocker") == "blocker":
+                    blockers.append(f"conflicting firewall manager: {manager['manager']}")
+        if blockers:
+            raise ValidationError("pre-flight failed: " + "; ".join(blockers))
 
     with exclusive_lock(initial.paths.lock):
         target = build_target(options)

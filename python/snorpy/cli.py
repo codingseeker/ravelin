@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import select
 import subprocess
@@ -59,6 +60,8 @@ def parse_apply_args(argv=None):
                         help="roll back to the saved pre-reload ruleset")
     parser.add_argument("--revert-timer", type=int, default=0,
                         help=argparse.SUPPRESS)
+    parser.add_argument("--revert-expected-saved-at", type=float, default=0.0,
+                        help=argparse.SUPPRESS)
     parser.add_argument("--version", action="version", version=__version__)
     return parser.parse_args(argv)
 
@@ -109,6 +112,54 @@ def _wait_for_confirmation(options, timeout_seconds):
     return 4
 
 
+def _read_rollback_meta(rb_path):
+    if not rb_path or not os.path.exists(rb_path):
+        return None
+    try:
+        with open(rb_path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _run_revert_timer(args):
+    rb_path = args.rollback_file
+    expected_saved_at = float(getattr(args, "revert_expected_saved_at", 0.0) or 0.0)
+    meta = _read_rollback_meta(rb_path)
+    if rb_path and meta is None:
+        return 0
+    if not expected_saved_at and meta and meta.get("saved_at"):
+        expected_saved_at = float(meta["saved_at"])
+    deadline = None
+    if meta and meta.get("deadline"):
+        deadline = float(meta["deadline"])
+    else:
+        deadline = time.time() + max(0, int(args.revert_timer))
+
+    while True:
+        meta = _read_rollback_meta(rb_path) if rb_path else None
+        if rb_path and meta is None:
+            return 0
+        if expected_saved_at and meta and meta.get("saved_at"):
+            if abs(float(meta["saved_at"]) - expected_saved_at) > 1e-6:
+                return 0
+        if meta and meta.get("deadline"):
+            deadline = float(meta["deadline"])
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.5, remaining))
+
+    if rb_path and not os.path.exists(rb_path):
+        return 0
+    try:
+        rollback_apply(_options_from_args(args, rollback_path=rb_path))
+    except (SnorpyError, OSError):
+        return 3
+    return 0
+
+
 def _spawn_revert_timer(args, rb_path, timeout_seconds):
     py_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     cmd = [
@@ -119,6 +170,9 @@ def _spawn_revert_timer(args, rb_path, timeout_seconds):
         "--revert-timer", str(timeout_seconds),
         "--rollback-file", rb_path,
     ]
+    meta = _read_rollback_meta(rb_path)
+    if meta and meta.get("saved_at"):
+        cmd.extend(["--revert-expected-saved-at", repr(float(meta["saved_at"]))])
     if args.runtime:
         cmd.extend(["--runtime", args.runtime])
     if args.lock:
@@ -139,14 +193,7 @@ def _spawn_revert_timer(args, rb_path, timeout_seconds):
 def main_apply(argv=None):
     args = parse_apply_args(argv)
     if args.revert_timer > 0:
-        time.sleep(args.revert_timer)
-        if args.rollback_file and not os.path.exists(args.rollback_file):
-            return 0
-        try:
-            rollback_apply(_options_from_args(args, rollback_path=args.rollback_file))
-        except (SnorpyError, OSError):
-            return 3
-        return 0
+        return _run_revert_timer(args)
     if args.confirm and args.rollback:
         sys.stderr.write("apply: use only one of --confirm or --rollback\n")
         return 2
@@ -234,7 +281,7 @@ def main_preflight(argv=None):
         sys.stdout.write(stable_json({"event": "preflight", "ok": False, "error": str(exc)}, indent=2))
         return 1
     sys.stdout.write(stable_json(report, indent=2))
-    if not report["ok"] or (args.strict and report["has_conflicts"]):
+    if not report["ok"] or report.get("has_blockers") or (args.strict and report["has_conflicts"]):
         return 1
     return 0
 

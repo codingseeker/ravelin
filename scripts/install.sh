@@ -28,7 +28,7 @@ while (( $# > 0 )); do
             shift
             ;;
         -h|--help)
-            printf 'usage: %s [--dry-run] [--enable] [--profile standard|server-edge|server-internal|edge-web|app-node|bastion]\n' "$0"
+            printf 'usage: %s [--dry-run] [--enable] [--profile standard|edge-web|app-node|bastion]\n' "$0"
             exit 0
             ;;
         *)
@@ -39,10 +39,18 @@ while (( $# > 0 )); do
 done
 
 case "$PROFILE" in
-    standard|server-edge|server-internal|edge-web|app-node|bastion)
+    standard|edge-web|app-node|bastion)
+        ;;
+    server-edge)
+        printf 'note: profile server-edge is deprecated; using edge-web\n' >&2
+        PROFILE="edge-web"
+        ;;
+    server-internal)
+        printf 'note: profile server-internal is deprecated; using app-node\n' >&2
+        PROFILE="app-node"
         ;;
     *)
-        printf 'error: unknown profile: %s (expected standard, server-edge, server-internal, edge-web, app-node, or bastion)\n' "$PROFILE" >&2
+        printf 'error: unknown profile: %s (expected standard, edge-web, app-node, or bastion)\n' "$PROFILE" >&2
         exit 2
         ;;
 esac

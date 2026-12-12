@@ -584,6 +584,7 @@ func (m *Manager) Start() error {
 		return err
 	}
 	m.startWatchdog()
+	m.resumePendingRollback()
 	return nil
 }
 
@@ -751,6 +752,72 @@ func (m *Manager) cancelRollbackTimerLocked() {
 	}
 }
 
+type rollbackSnapshotMeta struct {
+	SavedAt  float64  `json:"saved_at"`
+	Deadline *float64 `json:"deadline"`
+}
+
+func unixFloatToTime(ts float64) time.Time {
+	sec := int64(ts)
+	nsec := int64((ts - float64(sec)) * float64(time.Second))
+	return time.Unix(sec, nsec).UTC()
+}
+
+func (m *Manager) rollbackDeadlineFromDisk() (deadline time.Time, hasDeadline bool, exists bool) {
+	raw, err := os.ReadFile(m.rollbackPath())
+	if err != nil {
+		return time.Time{}, false, false
+	}
+	var meta rollbackSnapshotMeta
+	if jsonErr := json.Unmarshal(raw, &meta); jsonErr == nil {
+		if meta.Deadline != nil && *meta.Deadline > 0 {
+			return unixFloatToTime(*meta.Deadline), true, true
+		}
+		if meta.SavedAt > 0 {
+			timeoutSec := m.snapshot().Reload.ConfirmTimeoutSeconds
+			if timeoutSec > 0 {
+				return unixFloatToTime(meta.SavedAt).Add(time.Duration(timeoutSec) * time.Second), true, true
+			}
+		}
+	}
+	return time.Time{}, false, true
+}
+
+func (m *Manager) resumePendingRollback() {
+	deadline, hasDeadline, exists := m.rollbackDeadlineFromDisk()
+	if !exists {
+		return
+	}
+	if !hasDeadline {
+		m.reloadMu.Lock()
+		m.cancelRollbackTimerLocked()
+		m.rollbackGen++
+		m.reloadState.PendingConfirmation = true
+		m.reloadState.ConfirmDeadline = ""
+		m.reloadState.LastStatus = "pending_confirmation"
+		m.reloadMu.Unlock()
+		return
+	}
+	remaining := time.Until(deadline)
+	m.reloadMu.Lock()
+	m.cancelRollbackTimerLocked()
+	m.rollbackGen++
+	gen := m.rollbackGen
+	m.reloadState.PendingConfirmation = true
+	m.reloadState.ConfirmDeadline = deadline.Format(time.RFC3339)
+	m.reloadState.LastStatus = "pending_confirmation"
+	if remaining > 0 {
+		m.rollbackTimer = time.AfterFunc(remaining, func() {
+			m.autoRollbackIfUnconfirmed(gen)
+		})
+		m.reloadMu.Unlock()
+		return
+	}
+	m.reloadMu.Unlock()
+	fmt.Fprintf(os.Stderr, "ravelin safe-apply: pending rollback expired across restart; rolling back\n")
+	m.autoRollbackIfUnconfirmed(gen)
+}
+
 func (m *Manager) ReloadWithOptions(safe *bool, confirmTimeout int) (api.ReloadResult, error) {
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
@@ -804,11 +871,19 @@ func (m *Manager) ReloadWithOptions(safe *bool, confirmTimeout int) (api.ReloadR
 
 	pending := false
 	deadlineStr := ""
+	timerDelay := time.Duration(timeoutSec) * time.Second
 	if useSafe {
-		if _, statErr := os.Stat(m.rollbackPath()); statErr == nil {
+		if diskDeadline, hasDeadline, exists := m.rollbackDeadlineFromDisk(); exists {
 			pending = true
-			deadline := time.Now().UTC().Add(time.Duration(timeoutSec) * time.Second)
-			deadlineStr = deadline.Format(time.RFC3339)
+			if hasDeadline {
+				deadlineStr = diskDeadline.Format(time.RFC3339)
+				if remaining := time.Until(diskDeadline); remaining > 0 {
+					timerDelay = remaining
+				}
+			} else {
+				deadline := time.Now().UTC().Add(timerDelay)
+				deadlineStr = deadline.Format(time.RFC3339)
+			}
 		}
 	}
 
@@ -821,7 +896,7 @@ func (m *Manager) ReloadWithOptions(safe *bool, confirmTimeout int) (api.ReloadR
 		m.reloadState.PendingConfirmation = true
 		m.reloadState.ConfirmDeadline = deadlineStr
 		gen := m.rollbackGen
-		m.rollbackTimer = time.AfterFunc(time.Duration(timeoutSec)*time.Second, func() {
+		m.rollbackTimer = time.AfterFunc(timerDelay, func() {
 			m.autoRollbackIfUnconfirmed(gen)
 		})
 	} else {
