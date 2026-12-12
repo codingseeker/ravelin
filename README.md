@@ -124,6 +124,19 @@ sudo systemctl restart ravelin
 curl -fsS http://127.0.0.1:9191/health | jq
 ```
 
+Show firewall health, child processes, counters, active blocks, and recent rule
+events in the terminal:
+
+```sh
+ravelin status
+ravelin status --watch --interval 2s
+ravelin status --json
+```
+
+`status` reads `/health` and `/metrics` from the local API. If the daemon is
+stopped, it uses paths from `/run/ravelin/runtime.json` and the denylist and
+event logs. Override them with `--runtime` or `--api`.
+
 Validate a policy without touching the kernel:
 
 ```sh

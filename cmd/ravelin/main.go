@@ -48,6 +48,9 @@ func resolveAuthToken(flagToken, tokenFile string) (string, error) {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "status" {
+		os.Exit(runStatus(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	config := flag.String("config", "/etc/ravelin/policy.yaml", "policy path")
 	runtimePath := flag.String("runtime", "/run/ravelin/runtime.json", "compiled runtime config")
 	engine := flag.String("engine", "/opt/ravelin/bin/ravelin-engine", "engine binary")
