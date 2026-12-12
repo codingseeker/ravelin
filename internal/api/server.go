@@ -2,10 +2,16 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/codingseeker/ravelin/internal/firewall"
@@ -45,40 +51,198 @@ type Supervisor interface {
 	NftPath() string
 }
 
+type Config struct {
+	Address        string
+	UnixSocket     string
+	UnixSocketMode os.FileMode
+	AuthToken      string
+}
+
 type Server struct {
-	listener   net.Listener
-	supervisor Supervisor
-	address    string
+	listener     net.Listener
+	unixListener net.Listener
+	unixSocket   string
+	supervisor   Supervisor
+	address      string
+	authToken    string
+	closeOnce    sync.Once
 }
 
 func New(address string, supervisor Supervisor) (*Server, error) {
-	if address == "" {
-		address = DefaultAddress
+	return NewWithConfig(Config{Address: address}, supervisor)
+}
+
+func NewWithConfig(cfg Config, supervisor Supervisor) (*Server, error) {
+	addr := cfg.Address
+	if addr == "" && cfg.UnixSocket == "" {
+		addr = DefaultAddress
 	}
-	listener, err := net.Listen("tcp", address)
-	if err != nil {
-		return nil, err
+	if addr == "none" || addr == "off" {
+		addr = ""
+	}
+	var tcpListener net.Listener
+	if addr != "" {
+		var err error
+		tcpListener, err = net.Listen("tcp", addr)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var unixListener net.Listener
+	if cfg.UnixSocket != "" {
+		if err := os.MkdirAll(filepath.Dir(cfg.UnixSocket), 0o755); err != nil {
+			if tcpListener != nil {
+				_ = tcpListener.Close()
+			}
+			return nil, err
+		}
+		if info, err := os.Lstat(cfg.UnixSocket); err == nil {
+			if info.Mode()&os.ModeSocket == 0 {
+				if tcpListener != nil {
+					_ = tcpListener.Close()
+				}
+				return nil, fmt.Errorf("unix socket path %s exists and is not a socket", cfg.UnixSocket)
+			}
+			if err := os.Remove(cfg.UnixSocket); err != nil {
+				if tcpListener != nil {
+					_ = tcpListener.Close()
+				}
+				return nil, err
+			}
+		}
+		var err error
+		unixListener, err = net.Listen("unix", cfg.UnixSocket)
+		if err != nil {
+			if tcpListener != nil {
+				_ = tcpListener.Close()
+			}
+			return nil, err
+		}
+		mode := cfg.UnixSocketMode
+		if mode == 0 {
+			mode = 0o600
+		}
+		if err := os.Chmod(cfg.UnixSocket, mode); err != nil {
+			_ = unixListener.Close()
+			_ = os.Remove(cfg.UnixSocket)
+			if tcpListener != nil {
+				_ = tcpListener.Close()
+			}
+			return nil, err
+		}
 	}
 	return &Server{
-		listener:   listener,
-		supervisor: supervisor,
-		address:    address,
+		listener:     tcpListener,
+		unixListener: unixListener,
+		unixSocket:   cfg.UnixSocket,
+		supervisor:   supervisor,
+		address:      addr,
+		authToken:    cfg.AuthToken,
 	}, nil
 }
 
-func (s *Server) Serve() error {
+func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/policy/validate", s.handleValidate)
-	mux.HandleFunc("/policy/reload", s.handleReload)
-	mux.HandleFunc("/rules/reload", s.handleReload)
-	mux.HandleFunc("/honeypot/restart", s.handleHoneypotRestart)
-	server := &http.Server{Handler: s.hostGuard(mux)}
-	return server.Serve(s.listener)
+	mux.Handle("/policy/reload", s.authGuard(http.HandlerFunc(s.handleReload)))
+	mux.Handle("/rules/reload", s.authGuard(http.HandlerFunc(s.handleReload)))
+	mux.Handle("/honeypot/restart", s.authGuard(http.HandlerFunc(s.handleHoneypotRestart)))
+	return mux
+}
+
+func (s *Server) Serve() error {
+	routes := s.routes()
+	errCh := make(chan error, 2)
+	listeners := 0
+	if s.listener != nil {
+		listeners++
+		srv := &http.Server{Handler: s.hostGuard(routes)}
+		go func() {
+			errCh <- srv.Serve(s.listener)
+		}()
+	}
+	if s.unixListener != nil {
+		listeners++
+		srv := &http.Server{Handler: s.unixHostGuard(routes)}
+		go func() {
+			errCh <- srv.Serve(s.unixListener)
+		}()
+	}
+	if listeners == 0 {
+		return errors.New("no listeners configured")
+	}
+	var firstErr error
+	for i := 0; i < listeners; i++ {
+		if err := <-errCh; err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func (s *Server) Close() error {
-	return s.listener.Close()
+	var err error
+	s.closeOnce.Do(func() {
+		if s.listener != nil {
+			if closeErr := s.listener.Close(); closeErr != nil {
+				err = closeErr
+			}
+		}
+		if s.unixListener != nil {
+			if closeErr := s.unixListener.Close(); closeErr != nil && err == nil {
+				err = closeErr
+			}
+		}
+		if s.unixSocket != "" {
+			_ = os.Remove(s.unixSocket)
+		}
+	})
+	return err
+}
+
+func (s *Server) authGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.authToken == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		header := r.Header.Get("Authorization")
+		const prefix = "Bearer "
+		if len(header) <= len(prefix) || !strings.EqualFold(header[:len(prefix)], prefix) {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"unauthorized"}`))
+			return
+		}
+		provided := header[len(prefix):]
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(s.authToken)) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"unauthorized"}`))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) unixHostGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := strings.ToLower(r.Host)
+		if hostNoPort, _, err := net.SplitHostPort(host); err == nil {
+			host = hostNoPort
+		}
+		switch host {
+		case "", "localhost", "127.0.0.1", "::1", "unix":
+			next.ServeHTTP(w, r)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"ok":false,"reason":"invalid host"}`))
+		}
+	})
 }
 
 func (s *Server) allowedHosts() map[string]bool {

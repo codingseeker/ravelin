@@ -51,6 +51,11 @@ type Autoblock struct {
 	Allowlist          []string `json:"allowlist"`
 	Sources            []string `json:"sources"`
 	BlockOnHoneypotTag bool     `json:"block_on_honeypot_tag"`
+	MinHits            int      `json:"min_hits"`
+	HitWindowSeconds   int      `json:"hit_window_seconds"`
+	RequireEstablished bool     `json:"require_established"`
+	UDPMinHits         int      `json:"udp_min_hits"`
+	UDPWindowSeconds   int      `json:"udp_window_seconds"`
 	DenylistPath       string   `json:"denylist_path"`
 	EventLogPath       string   `json:"event_log_path"`
 }
@@ -144,6 +149,10 @@ func (r Runtime) Validate() error {
 	if r.Autoblock.Enabled {
 		if r.Autoblock.TTLSeconds <= 0 || r.Autoblock.MaxEntries <= 0 {
 			return fmt.Errorf("runtime autoblock ttl and max must be positive")
+		}
+		if r.Autoblock.MinHits <= 0 || r.Autoblock.HitWindowSeconds <= 0 ||
+			r.Autoblock.UDPMinHits <= 0 || r.Autoblock.UDPWindowSeconds <= 0 {
+			return fmt.Errorf("runtime autoblock thresholds and windows must be positive")
 		}
 		if r.Autoblock.DenylistPath == "" || r.Autoblock.EventLogPath == "" {
 			return fmt.Errorf("runtime autoblock paths are required")

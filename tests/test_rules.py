@@ -113,6 +113,33 @@ class SchemaTests(unittest.TestCase):
             policy(paths={"runtime_dir": "/run/ravelin/rules.json",
                           "rules": "/run/ravelin/rules.json"})
 
+    def test_autoblock_anti_spoofing_defaults_and_validation(self):
+        parsed = policy()
+        self.assertEqual(parsed.autoblock.min_hits, 1)
+        self.assertEqual(parsed.autoblock.hit_window_seconds, 60)
+        self.assertTrue(parsed.autoblock.require_established)
+        self.assertEqual(parsed.autoblock.udp_min_hits, 3)
+        self.assertEqual(parsed.autoblock.udp_window_seconds, 60)
+
+        custom = policy(autoblock={
+            "enabled": True,
+            "min_hits": 4,
+            "hit_window_seconds": 120,
+            "require_established": False,
+            "udp_min_hits": 5,
+            "udp_window_seconds": 90,
+        })
+        self.assertEqual(custom.autoblock.min_hits, 4)
+        self.assertEqual(custom.autoblock.hit_window_seconds, 120)
+        self.assertFalse(custom.autoblock.require_established)
+        self.assertEqual(custom.autoblock.udp_min_hits, 5)
+        self.assertEqual(custom.autoblock.udp_window_seconds, 90)
+
+        with self.assertRaises(ValidationError):
+            policy(autoblock={"enabled": True, "min_hits": 0})
+        with self.assertRaises(ValidationError):
+            policy(autoblock={"enabled": True, "udp_window_seconds": 0})
+
 
 class RulesetTests(unittest.TestCase):
     def test_two_input_chains_and_default_deny(self):

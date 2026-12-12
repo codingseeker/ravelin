@@ -78,3 +78,28 @@ func TestLoadRejectsNonBypassQueue(t *testing.T) {
 		t.Fatal("expected a non-bypass queue error")
 	}
 }
+
+func TestLoadRejectsNonPositiveAutoblockThresholds(t *testing.T) {
+	config := validRuntime()
+	config.Autoblock = Autoblock{
+		Enabled:            true,
+		TTLSeconds:         3600,
+		MaxEntries:         10000,
+		Sources:            []string{"honeypot", "alerts"},
+		MinHits:            0,
+		HitWindowSeconds:   60,
+		RequireEstablished: true,
+		UDPMinHits:         3,
+		UDPWindowSeconds:   60,
+		DenylistPath:       "/run/ravelin/denylist.json",
+		EventLogPath:       "/var/log/ravelin/blocks.jsonl",
+	}
+	if _, err := Load(writeDocument(t, config)); err == nil {
+		t.Fatal("expected min_hits validation error")
+	}
+	config.Autoblock.MinHits = 1
+	config.Autoblock.UDPWindowSeconds = 0
+	if _, err := Load(writeDocument(t, config)); err == nil {
+		t.Fatal("expected udp_window_seconds validation error")
+	}
+}

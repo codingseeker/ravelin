@@ -30,7 +30,8 @@ HONEYPOT_KEYS = {
 }
 AUTOBLOCK_KEYS = {
     "enabled", "ttl_seconds", "max_entries", "dry_run", "allowlist",
-    "sources", "block_on_honeypot_tag",
+    "sources", "block_on_honeypot_tag", "min_hits", "hit_window_seconds",
+    "require_established", "udp_min_hits", "udp_window_seconds",
 }
 PATH_KEYS = {
     "runtime_dir", "rules", "runtime", "denylist", "fingerprint", "lock",
@@ -115,6 +116,11 @@ class AutoblockConfig:
     allowlist: tuple = ()
     sources: tuple = AUTOBLOCK_SOURCES
     block_on_honeypot_tag: bool = False
+    min_hits: int = 1
+    hit_window_seconds: int = 60
+    require_established: bool = True
+    udp_min_hits: int = 3
+    udp_window_seconds: int = 60
 
 
 @dataclass
@@ -167,6 +173,11 @@ class Policy:
                 "allowlist": list(self.autoblock.allowlist),
                 "sources": list(self.autoblock.sources),
                 "block_on_honeypot_tag": self.autoblock.block_on_honeypot_tag,
+                "min_hits": self.autoblock.min_hits,
+                "hit_window_seconds": self.autoblock.hit_window_seconds,
+                "require_established": self.autoblock.require_established,
+                "udp_min_hits": self.autoblock.udp_min_hits,
+                "udp_window_seconds": self.autoblock.udp_window_seconds,
                 "denylist_path": self.paths.denylist,
                 "event_log_path": self.paths.blocks,
             },
@@ -258,6 +269,11 @@ def _migrate_v1(doc, source):
             "allowlist": [],
             "sources": list(AUTOBLOCK_SOURCES),
             "block_on_honeypot_tag": False,
+            "min_hits": 1,
+            "hit_window_seconds": 60,
+            "require_established": True,
+            "udp_min_hits": 3,
+            "udp_window_seconds": 60,
         },
         "paths": paths,
         "rules": [],
@@ -384,10 +400,26 @@ def _validate_autoblock(doc):
     block_on_tag = require_bool(
         doc.get("block_on_honeypot_tag", False),
         "autoblock.block_on_honeypot_tag")
+    min_hits = require_int(
+        doc.get("min_hits", 1), "autoblock.min_hits", 1, 10**6)
+    hit_window = require_int(
+        doc.get("hit_window_seconds", 60),
+        "autoblock.hit_window_seconds", 1, MAX_DAYS)
+    require_established = require_bool(
+        doc.get("require_established", True),
+        "autoblock.require_established")
+    udp_min_hits = require_int(
+        doc.get("udp_min_hits", 3), "autoblock.udp_min_hits", 1, 10**6)
+    udp_window = require_int(
+        doc.get("udp_window_seconds", 60),
+        "autoblock.udp_window_seconds", 1, MAX_DAYS)
     return AutoblockConfig(
         enabled=enabled, ttl_seconds=ttl, max_entries=max_entries,
         dry_run=dry_run, allowlist=allowlist, sources=tuple(sources),
         block_on_honeypot_tag=block_on_tag,
+        min_hits=min_hits, hit_window_seconds=hit_window,
+        require_established=require_established,
+        udp_min_hits=udp_min_hits, udp_window_seconds=udp_window,
     )
 
 

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -25,6 +26,27 @@ type startupLog struct {
 	AutoblockPID int    `json:"autoblock_pid"`
 }
 
+func resolveAuthToken(flagToken, tokenFile string) (string, error) {
+	if flagToken != "" && tokenFile != "" {
+		return "", fmt.Errorf("use only one of --auth-token or --auth-token-file")
+	}
+	if tokenFile != "" {
+		data, err := os.ReadFile(tokenFile)
+		if err != nil {
+			return "", fmt.Errorf("cannot read auth token file %s: %w", tokenFile, err)
+		}
+		token := strings.TrimSpace(string(data))
+		if token == "" {
+			return "", fmt.Errorf("auth token file %s is empty", tokenFile)
+		}
+		return token, nil
+	}
+	if flagToken != "" {
+		return flagToken, nil
+	}
+	return strings.TrimSpace(os.Getenv("RAVELIN_API_TOKEN")), nil
+}
+
 func main() {
 	config := flag.String("config", "/etc/ravelin/policy.yaml", "policy path")
 	runtimePath := flag.String("runtime", "/run/ravelin/runtime.json", "compiled runtime config")
@@ -32,8 +54,17 @@ func main() {
 	python := flag.String("python", "/opt/ravelin/python/", "python modules directory")
 	pythonBin := flag.String("python-bin", "python3", "python interpreter")
 	nftBin := flag.String("nft", "nft", "nftables CLI binary")
-	listen := flag.String("listen", api.DefaultAddress, "API listen address")
+	listen := flag.String("listen", api.DefaultAddress, "API listen address (or \"none\" to disable TCP)")
+	unixSocket := flag.String("unix-socket", "", "optional Unix domain socket path for API control")
+	authToken := flag.String("auth-token", "", "optional bearer token for mutating API endpoints")
+	authTokenFile := flag.String("auth-token-file", "", "optional file containing bearer token for mutating API endpoints")
 	flag.Parse()
+
+	token, err := resolveAuthToken(*authToken, *authTokenFile)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 
 	if err := os.MkdirAll(filepath.Dir(*runtimePath), 0755); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -75,7 +106,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	server, err := api.New(*listen, manager)
+	server, err := api.NewWithConfig(api.Config{
+		Address:        *listen,
+		UnixSocket:     *unixSocket,
+		UnixSocketMode: 0o600,
+		AuthToken:      token,
+	}, manager)
 	if err != nil {
 		manager.Stop()
 		fmt.Fprintln(os.Stderr, err)

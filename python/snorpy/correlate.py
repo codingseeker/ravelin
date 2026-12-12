@@ -4,6 +4,7 @@ import os
 import signal
 import sys
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
@@ -50,12 +51,22 @@ class CorrelatorConfig:
     denylist_path: Optional[str] = None
     fingerprint_path: Optional[str] = None
     lock_path: Optional[str] = None
+    min_hits: int = 1
+    hit_window_seconds: int = 60
+    require_established: bool = True
+    udp_min_hits: int = 3
+    udp_window_seconds: int = 60
 
 
 class Correlator:
     def __init__(self, config):
+        if config.min_hits < 1 or config.hit_window_seconds < 1:
+            raise ValidationError("min_hits and hit_window_seconds must be >= 1")
+        if config.udp_min_hits < 1 or config.udp_window_seconds < 1:
+            raise ValidationError("udp_min_hits and udp_window_seconds must be >= 1")
         self.config = config
         self.entries = {}
+        self.hit_windows = {}
         self.stop = False
         self.dirty = False
         self.last_apply = -config.apply_interval
@@ -65,7 +76,8 @@ class Correlator:
         self._load_existing()
 
     def _load_existing(self):
-        for entry in load_entries(self.config.output_path):
+        for entry in load_entries(
+                self.config.output_path, max_entries=self.config.max_entries):
             if not self._skipped(entry.ip):
                 self.entries[entry.ip] = entry
 
@@ -122,7 +134,9 @@ class Correlator:
 
     def _evict_max(self, now):
         while len(self.entries) > self.config.max_entries:
-            oldest = min(self.entries, key=lambda key: self.entries[key].expires)
+            oldest = min(
+                self.entries,
+                key=lambda key: (self.entries[key].expires, key))
             del self.entries[oldest]
             self._write_event({
                 "event": "unblock",
@@ -152,7 +166,12 @@ class Correlator:
         if self.config.dry_run:
             return True
         try:
-            write_entries(self.config.output_path, self.entries.values(), now)
+            write_entries(
+                self.config.output_path,
+                self.entries.values(),
+                now,
+                max_entries=self.config.max_entries,
+            )
         except OSError as exc:
             self._write_event({
                 "event": "write_error",
@@ -189,6 +208,39 @@ class Correlator:
         log_json(report)
         return True
 
+    def _record_hit(self, text, bucket, required_hits, window_seconds, now):
+        try:
+            address = str(ipaddress.ip_address(text))
+        except (TypeError, ValueError):
+            return False
+        if self._skipped(address):
+            return False
+        if required_hits <= 1:
+            return True
+        cap = max(4096, self.config.max_entries * 4)
+        if len(self.hit_windows) > cap:
+            stale = [
+                key for key, (entries, win) in self.hit_windows.items()
+                if not entries or now - entries[-1] >= win
+            ]
+            for key in stale:
+                del self.hit_windows[key]
+        key = (address, bucket)
+        bucket_state = self.hit_windows.get(key)
+        if bucket_state is None:
+            entries = deque()
+            self.hit_windows[key] = (entries, window_seconds)
+        else:
+            entries, _ = bucket_state
+            self.hit_windows[key] = (entries, window_seconds)
+        while entries and now - entries[0] >= window_seconds:
+            entries.popleft()
+        entries.append(now)
+        if len(entries) >= required_hits:
+            entries.clear()
+            return True
+        return False
+
     def process_line(self, line, source, now=None):
         if now is None:
             now = time.time()
@@ -204,29 +256,56 @@ class Correlator:
             if payload.get("event") != "connect":
                 return
             src_ip = payload.get("src_ip")
-            if isinstance(src_ip, str):
+            if not isinstance(src_ip, str):
+                return
+            proto = str(payload.get("proto", "tcp")).lower()
+            established = payload.get("established", proto == "tcp")
+            if self.config.require_established and established is not True:
+                return
+            if proto == "udp":
+                required_hits = max(
+                    self.config.min_hits, self.config.udp_min_hits)
+                window = self.config.udp_window_seconds
+                bucket = "honeypot:udp"
+            else:
+                required_hits = self.config.min_hits
+                window = self.config.hit_window_seconds
+                bucket = "honeypot"
+            if self._record_hit(src_ip, bucket, required_hits, window, now):
                 self.add(src_ip, "honeypot", now=now)
             return
         if "alerts" not in self.config.sources:
             return
-        if payload.get("block") is True:
-            src_ip = payload.get("src")
-            sid = payload.get("sid")
-            ttl = payload.get("ttl_seconds")
-            if not isinstance(ttl, int) or ttl <= 0:
-                ttl = None
-            if isinstance(src_ip, str):
-                reason = f"sid:{sid}" if isinstance(sid, int) else "alert"
-                self.add(src_ip, reason, sid=sid, ttl=ttl, now=now)
+        is_block = payload.get("block") is True
+        is_tag = bool(
+            self.config.block_on_honeypot_tag and payload.get("honeypot_tag"))
+        if not is_block and not is_tag:
             return
-        if self.config.block_on_honeypot_tag and payload.get("honeypot_tag"):
-            src_ip = payload.get("src")
-            sid = payload.get("sid")
-            ttl = payload.get("ttl_seconds")
-            if not isinstance(ttl, int) or ttl <= 0:
-                ttl = None
-            if isinstance(src_ip, str):
-                self.add(src_ip, "honeypot-tag", sid=sid, ttl=ttl, now=now)
+        src_ip = payload.get("src")
+        if not isinstance(src_ip, str):
+            return
+        if self.config.require_established and payload.get("established") is False:
+            return
+        proto = str(payload.get("proto", "")).lower()
+        if proto == "udp" and payload.get("established") is not True:
+            required_hits = max(self.config.min_hits, self.config.udp_min_hits)
+            window = self.config.udp_window_seconds
+            bucket = "alerts:udp"
+        else:
+            required_hits = self.config.min_hits
+            window = self.config.hit_window_seconds
+            bucket = "alerts"
+        if not self._record_hit(src_ip, bucket, required_hits, window, now):
+            return
+        sid = payload.get("sid")
+        ttl = payload.get("ttl_seconds")
+        if not isinstance(ttl, int) or ttl <= 0:
+            ttl = None
+        if is_block:
+            reason = f"sid:{sid}" if isinstance(sid, int) else "alert"
+            self.add(src_ip, reason, sid=sid, ttl=ttl, now=now)
+            return
+        self.add(src_ip, "honeypot-tag", sid=sid, ttl=ttl, now=now)
 
     def tail(self, path, source, now=None):
         try:

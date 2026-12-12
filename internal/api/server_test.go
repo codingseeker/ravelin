@@ -1,8 +1,11 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -176,5 +179,142 @@ func TestValidateReloadAndHoneypotRestartEndpoints(t *testing.T) {
 	}
 	if errBody["ok"] != false {
 		t.Fatalf("expected ok=false in error JSON, got %+v", errBody)
+	}
+}
+
+func TestBearerAuthProtectsMutatingEndpoints(t *testing.T) {
+	sup := &stubSupervisor{
+		validateOut: `{"ok":true}`,
+		reloadOut:   `{"status":"ok"}`,
+		nftPath:     writeStubNft(t, true),
+	}
+	srv := &Server{
+		address:    DefaultAddress,
+		supervisor: sup,
+		authToken:  "secret-token-123",
+	}
+	handler := srv.hostGuard(srv.routes())
+
+	// Read-only endpoints remain reachable without a bearer token.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/health"},
+		{http.MethodPost, "/policy/validate"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Host = DefaultAddress
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s %s without token expected 200, got %d", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// Mutating endpoints reject missing or wrong bearer tokens.
+	for _, path := range []string{"/policy/reload", "/rules/reload", "/honeypot/restart"} {
+		reqMissing := httptest.NewRequest(http.MethodPost, path, nil)
+		reqMissing.Host = DefaultAddress
+		recMissing := httptest.NewRecorder()
+		handler.ServeHTTP(recMissing, reqMissing)
+		if recMissing.Code != http.StatusUnauthorized {
+			t.Fatalf("POST %s without token expected 401, got %d", path, recMissing.Code)
+		}
+
+		reqWrong := httptest.NewRequest(http.MethodPost, path, nil)
+		reqWrong.Host = DefaultAddress
+		reqWrong.Header.Set("Authorization", "Bearer wrong")
+		recWrong := httptest.NewRecorder()
+		handler.ServeHTTP(recWrong, reqWrong)
+		if recWrong.Code != http.StatusUnauthorized {
+			t.Fatalf("POST %s with wrong token expected 401, got %d", path, recWrong.Code)
+		}
+
+		reqOK := httptest.NewRequest(http.MethodPost, path, nil)
+		reqOK.Host = DefaultAddress
+		reqOK.Header.Set("Authorization", "Bearer secret-token-123")
+		recOK := httptest.NewRecorder()
+		handler.ServeHTTP(recOK, reqOK)
+		if recOK.Code != http.StatusOK {
+			t.Fatalf("POST %s with valid token expected 200, got %d: %s", path, recOK.Code, recOK.Body.String())
+		}
+	}
+}
+
+func TestUnixDomainSocketControlsPermissionsAndServesRequests(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "control.sock")
+	sup := &stubSupervisor{
+		reloadOut: `{"status":"ok"}`,
+		nftPath:   writeStubNft(t, true),
+	}
+	srv, err := NewWithConfig(Config{
+		Address:    "none",
+		UnixSocket: sockPath,
+		AuthToken:  "unix-token",
+	}, sup)
+	if err != nil {
+		t.Fatalf("NewWithConfig failed: %v", err)
+	}
+	go func() {
+		_ = srv.Serve()
+	}()
+	t.Cleanup(func() {
+		_ = srv.Close()
+	})
+
+	info, err := os.Stat(sockPath)
+	if err != nil {
+		t.Fatalf("stat unix socket: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions on unix socket, got %o", info.Mode().Perm())
+	}
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+
+	resp, err := client.Get("http://localhost/health")
+	if err != nil {
+		t.Fatalf("GET /health over unix socket failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on unix /health, got %d", resp.StatusCode)
+	}
+
+	reqUnauth, _ := http.NewRequest(http.MethodPost, "http://localhost/policy/reload", nil)
+	respUnauth, err := client.Do(reqUnauth)
+	if err != nil {
+		t.Fatalf("POST /policy/reload over unix socket failed: %v", err)
+	}
+	_ = respUnauth.Body.Close()
+	if respUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", respUnauth.StatusCode)
+	}
+
+	reqAuth, _ := http.NewRequest(http.MethodPost, "http://localhost/policy/reload", nil)
+	reqAuth.Header.Set("Authorization", "Bearer unix-token")
+	respAuth, err := client.Do(reqAuth)
+	if err != nil {
+		t.Fatalf("POST /policy/reload with token failed: %v", err)
+	}
+	body, _ := io.ReadAll(respAuth.Body)
+	_ = respAuth.Body.Close()
+	if respAuth.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 with token, got %d: %s", respAuth.StatusCode, string(body))
+	}
+
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if _, err := os.Stat(sockPath); !os.IsNotExist(err) {
+		t.Fatalf("expected unix socket to be removed on Close, got err=%v", err)
 	}
 }

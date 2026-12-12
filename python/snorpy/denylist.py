@@ -6,6 +6,8 @@ from typing import Iterable, Optional
 
 from .util import atomic_write, log_json, rfc3339_now, stable_json
 
+DEFAULT_MAX_ENTRIES = 10000
+
 
 @dataclass
 class BlockEntry:
@@ -32,7 +34,33 @@ def normalize_ip(value):
         return None
 
 
-def load_entries(path, now=None):
+def cap_entries(entries: Iterable[BlockEntry],
+                max_entries: Optional[int] = DEFAULT_MAX_ENTRIES,
+                now: Optional[float] = None):
+    """Deduplicate active entries and deterministically evict soonest-expiring ones."""
+    if now is None:
+        now = time.time()
+    by_ip = {}
+    for entry in entries:
+        if entry.expires <= now:
+            continue
+        existing = by_ip.get(entry.ip)
+        if existing is None or entry.expires > existing.expires:
+            by_ip[entry.ip] = entry
+    active = list(by_ip.values())
+    if max_entries is not None:
+        if max_entries <= 0:
+            return []
+        if len(active) > max_entries:
+            # Sort soonest-expiring (and lexicographically smallest IP on ties)
+            # first so eviction is deterministic across runs.
+            active.sort(key=lambda item: (item.expires, item.ip))
+            active = active[len(active) - max_entries:]
+    active.sort(key=lambda item: (item.ip, item.expires))
+    return active
+
+
+def load_entries(path, now=None, max_entries=DEFAULT_MAX_ENTRIES):
     if now is None:
         now = time.time()
     try:
@@ -68,29 +96,18 @@ def load_entries(path, now=None):
                 text = normalize_ip(item)
                 if text is not None:
                     entries.append(BlockEntry(text, now + 3600, "legacy", None))
-    return entries
+    return cap_entries(entries, max_entries=max_entries, now=now)
 
 
-def load_ips(path, now=None, limit=None):
-    result = []
-    seen = set()
-    for entry in load_entries(path, now):
-        if entry.ip in seen:
-            continue
-        seen.add(entry.ip)
-        result.append(entry.ip)
-        if limit is not None and len(result) >= limit:
-            break
-    return result
+def load_ips(path, now=None, limit=DEFAULT_MAX_ENTRIES):
+    return [entry.ip for entry in load_entries(path, now=now, max_entries=limit)]
 
 
-def write_entries(path, entries: Iterable[BlockEntry], now=None):
+def write_entries(path, entries: Iterable[BlockEntry], now=None,
+                  max_entries=DEFAULT_MAX_ENTRIES):
     if now is None:
         now = time.time()
-    ordered = sorted(
-        (entry for entry in entries if entry.expires > now),
-        key=lambda item: (item.ip, item.expires),
-    )
+    ordered = cap_entries(entries, max_entries=max_entries, now=now)
     payload = {
         "version": 2,
         "generated_at": rfc3339_now(),

@@ -112,6 +112,8 @@ class Honeypot:
                 data = b""
             self.log_event({
                 "event": "connect",
+                "proto": "tcp",
+                "established": True,
                 "src_ip": src_ip,
                 "src_port": src_port,
                 "dst_port": dst_port,

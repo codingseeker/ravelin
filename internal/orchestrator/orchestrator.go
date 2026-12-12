@@ -369,6 +369,23 @@ func (m *Manager) correlatorCommand() (*exec.Cmd, error) {
 	if cfg.Paths.Blocks != "" {
 		args = append(args, "--event-log", cfg.Paths.Blocks)
 	}
+	if cfg.Autoblock.MinHits > 0 {
+		args = append(args, "--min-hits", strconv.Itoa(cfg.Autoblock.MinHits))
+	}
+	if cfg.Autoblock.HitWindowSeconds > 0 {
+		args = append(args, "--hit-window-seconds", strconv.Itoa(cfg.Autoblock.HitWindowSeconds))
+	}
+	if cfg.Autoblock.UDPMinHits > 0 {
+		args = append(args, "--udp-min-hits", strconv.Itoa(cfg.Autoblock.UDPMinHits))
+	}
+	if cfg.Autoblock.UDPWindowSeconds > 0 {
+		args = append(args, "--udp-window-seconds", strconv.Itoa(cfg.Autoblock.UDPWindowSeconds))
+	}
+	if cfg.Autoblock.RequireEstablished {
+		args = append(args, "--require-established")
+	} else {
+		args = append(args, "--no-require-established")
+	}
 	cmd := exec.Command(m.pythonBin, args...)
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr

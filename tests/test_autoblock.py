@@ -177,6 +177,67 @@ class CorrelatorTests(unittest.TestCase):
         worker.tail(str(self.honeypot_log), "honeypot", 1000.0)
         self.assertIn("203.0.113.25", worker.entries)
 
+    def test_min_hits_requires_threshold_within_window_before_blocking(self):
+        worker = self.worker(min_hits=3, hit_window_seconds=10)
+        line = json.dumps({"event": "connect", "src_ip": "203.0.113.60"})
+        worker.process_line(line, "honeypot", now=1000.0)
+        worker.process_line(line, "honeypot", now=1004.0)
+        self.assertNotIn("203.0.113.60", worker.entries)
+        # First hit expires at 1011.0 (1011 - 1000 >= 10), leaving 2 hits.
+        worker.process_line(line, "honeypot", now=1011.0)
+        self.assertNotIn("203.0.113.60", worker.entries)
+        # Third hit inside window triggers block.
+        worker.process_line(line, "honeypot", now=1012.0)
+        self.assertIn("203.0.113.60", worker.entries)
+
+    def test_honeypot_requires_established_by_default(self):
+        strict = self.worker(require_established=True)
+        strict.process_line(
+            json.dumps({
+                "event": "connect", "proto": "tcp",
+                "established": False, "src_ip": "203.0.113.61",
+            }),
+            "honeypot",
+            now=1000.0,
+        )
+        self.assertNotIn("203.0.113.61", strict.entries)
+
+        permissive = self.worker(require_established=False)
+        permissive.process_line(
+            json.dumps({
+                "event": "connect", "proto": "tcp",
+                "established": False, "src_ip": "203.0.113.61",
+            }),
+            "honeypot",
+            now=1000.0,
+        )
+        self.assertIn("203.0.113.61", permissive.entries)
+
+    def test_stateless_udp_alerts_require_udp_threshold_within_window(self):
+        worker = self.worker(min_hits=1, udp_min_hits=3, udp_window_seconds=15)
+        udp_alert = json.dumps({
+            "event": "alert", "sid": 2001, "proto": "udp",
+            "src": "203.0.113.62", "block": True, "ttl_seconds": 120,
+        })
+        worker.process_line(udp_alert, "alerts", now=2000.0)
+        worker.process_line(udp_alert, "alerts", now=2005.0)
+        self.assertNotIn("203.0.113.62", worker.entries)
+        worker.process_line(udp_alert, "alerts", now=2010.0)
+        self.assertIn("203.0.113.62", worker.entries)
+        self.assertEqual(worker.entries["203.0.113.62"].expires, 2130.0)
+
+    def test_unestablished_alert_skipped_when_require_established(self):
+        worker = self.worker(require_established=True)
+        worker.process_line(
+            json.dumps({
+                "event": "alert", "sid": 2002, "proto": "tcp",
+                "established": False, "src": "203.0.113.63", "block": True,
+            }),
+            "alerts",
+            now=1000.0,
+        )
+        self.assertNotIn("203.0.113.63", worker.entries)
+
     def test_write_failure_is_reported(self):
         worker = self.worker()
         worker.add("203.0.113.44", "honeypot", now=time.time())
@@ -223,6 +284,26 @@ class DenylistTests(unittest.TestCase):
             ]}), encoding="utf-8")
             self.assertEqual(len(denylist.load_ips(str(path), now=2000,
                                                    limit=2)), 2)
+
+    def test_write_entries_evicts_soonest_expiring_deterministically(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "denylist.json"
+            entries = [
+                denylist.BlockEntry("203.0.113.30", 2100.0, "honeypot"),
+                denylist.BlockEntry("203.0.113.10", 2500.0, "honeypot"),
+                denylist.BlockEntry("203.0.113.20", 2500.0, "honeypot"),
+                denylist.BlockEntry("203.0.113.40", 2900.0, "honeypot"),
+            ]
+            kept = denylist.write_entries(
+                str(path), entries, now=2000.0, max_entries=2)
+            self.assertEqual(
+                [item.ip for item in kept],
+                ["203.0.113.20", "203.0.113.40"],
+            )
+            self.assertEqual(
+                denylist.load_ips(str(path), now=2000.0, limit=2),
+                ["203.0.113.20", "203.0.113.40"],
+            )
 
 
 if __name__ == "__main__":

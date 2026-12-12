@@ -213,6 +213,15 @@ def parse_correlate_args(argv=None):
     parser.add_argument("--allowlist", default=None)
     parser.add_argument("--sources", default=None)
     parser.add_argument("--block-on-honeypot-tag", action="store_true")
+    parser.add_argument("--min-hits", type=int, default=None)
+    parser.add_argument("--hit-window-seconds", type=int, default=None)
+    parser.add_argument(
+        "--require-established",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
+    parser.add_argument("--udp-min-hits", type=int, default=None)
+    parser.add_argument("--udp-window-seconds", type=int, default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--no-apply", action="store_true")
     parser.add_argument("--apply-interval", type=float, default=5.0)
@@ -232,11 +241,34 @@ def main_correlate(argv=None):
         return 1
     ttl = args.ttl if args.ttl is not None else policy.autoblock.ttl_seconds
     max_entries = args.max if args.max is not None else policy.autoblock.max_entries
-    if ttl <= 0 or max_entries <= 0 or args.apply_interval <= 0:
+    min_hits = args.min_hits if args.min_hits is not None else policy.autoblock.min_hits
+    hit_window = (
+        args.hit_window_seconds
+        if args.hit_window_seconds is not None
+        else policy.autoblock.hit_window_seconds
+    )
+    udp_min_hits = (
+        args.udp_min_hits
+        if args.udp_min_hits is not None
+        else policy.autoblock.udp_min_hits
+    )
+    udp_window = (
+        args.udp_window_seconds
+        if args.udp_window_seconds is not None
+        else policy.autoblock.udp_window_seconds
+    )
+    require_established = (
+        args.require_established
+        if args.require_established is not None
+        else policy.autoblock.require_established
+    )
+    if (ttl <= 0 or max_entries <= 0 or args.apply_interval <= 0
+            or min_hits <= 0 or hit_window <= 0
+            or udp_min_hits <= 0 or udp_window <= 0):
         log_json({
             "event": "correlator_start",
             "status": "validation_error",
-            "reason": "ttl, max, and apply interval must be positive",
+            "reason": "ttl, max, hit thresholds, windows, and apply interval must be positive",
         })
         return 1
     sources = policy.autoblock.sources
@@ -277,6 +309,11 @@ def main_correlate(argv=None):
         denylist_path=args.denylist or (args.out or policy.paths.denylist),
         fingerprint_path=args.fingerprint,
         lock_path=args.lock,
+        min_hits=min_hits,
+        hit_window_seconds=hit_window,
+        require_established=require_established,
+        udp_min_hits=udp_min_hits,
+        udp_window_seconds=udp_window,
     )
     return Correlator(config).run()
 
