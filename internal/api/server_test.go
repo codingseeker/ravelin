@@ -488,6 +488,18 @@ func TestSafeReloadConfirmRollbackAndHealthTelemetry(t *testing.T) {
 		t.Fatalf("expected safe=true timeout=45, got safe=%v timeout=%d", sup.lastSafeArg, sup.lastTimeoutArg)
 	}
 
+	reqRevertAfter := httptest.NewRequest(http.MethodPost, "/policy/reload?revert_after=30", nil)
+	reqRevertAfter.Host = DefaultAddress
+	reqRevertAfter.Header.Set("Authorization", "Bearer srv-secret")
+	recRevertAfter := httptest.NewRecorder()
+	handler.ServeHTTP(recRevertAfter, reqRevertAfter)
+	if recRevertAfter.Code != http.StatusOK {
+		t.Fatalf("POST /policy/reload?revert_after=30 expected 200, got %d", recRevertAfter.Code)
+	}
+	if sup.lastSafeArg == nil || !*sup.lastSafeArg || sup.lastTimeoutArg != 30 {
+		t.Fatalf("expected safe=true timeout=30 for revert_after, got safe=%v timeout=%d", sup.lastSafeArg, sup.lastTimeoutArg)
+	}
+
 	reqConfirm := httptest.NewRequest(http.MethodPost, "/policy/confirm", nil)
 	reqConfirm.Host = DefaultAddress
 	reqConfirm.Header.Set("Authorization", "Bearer srv-secret")
@@ -534,6 +546,9 @@ func TestSafeReloadConfirmRollbackAndHealthTelemetry(t *testing.T) {
 		"ravelin_policy_rollbacks_total 1",
 		"ravelin_policy_pending_confirmation 1",
 		"ravelin_engine_reloads_total 3",
+		"ravelin_forwarded_events_total",
+		"ravelin_forward_dropped_total",
+		"ravelin_forward_errors_total",
 	} {
 		if !strings.Contains(prom, want) {
 			t.Fatalf("prometheus output missing %q:\n%s", want, prom)

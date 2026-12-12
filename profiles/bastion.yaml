@@ -1,0 +1,88 @@
+version: 2
+profile: bastion
+
+# Default-deny is mandatory.
+default_policy: drop
+
+# Add jump-host client/corporate VPN CIDRs before enabling production traffic.
+admin_allow_cidrs: []
+
+protected_ports:
+  tcp: [22]
+  udp: []
+
+allow:
+  inbound_tcp: [22]
+  inbound_udp: []
+  icmp: true
+  dhcpv6: true
+
+inline_drop: []
+
+reload:
+  safe_apply: true
+  confirm_timeout_seconds: 60
+  preserve_active_ssh: true
+
+engine:
+  enabled: true
+  queue_num: 100
+  queue_bypass: true
+  max_queue_len: 8192
+  max_alerts_bytes: 52428800
+
+honeypot:
+  enabled: true
+  role: bastion
+  bind: 0.0.0.0
+  ports: [2222]
+  banner_profile: openssh
+  read_timeout_ms: 2000
+  max_read_bytes: 512
+  rate_limit_count: 10
+  rate_limit_window_seconds: 60
+  open_firewall: true
+  collision_policy: skip
+  max_connections: 128
+  max_log_bytes: 52428800
+
+autoblock:
+  enabled: true
+  ttl_seconds: 3600
+  max_entries: 10000
+  dry_run: false
+  allowlist: []
+  sources: [honeypot, alerts]
+  block_on_honeypot_tag: false
+  min_hits: 1
+  hit_window_seconds: 60
+  require_established: true
+  udp_min_hits: 3
+  udp_window_seconds: 60
+  max_event_log_bytes: 52428800
+  subnet_dampen_threshold: 4
+  subnet_window_seconds: 300
+  subnet_escalate: false
+  cooldown_seconds: 60
+  repeat_ttl_multiplier: 2
+  max_ttl_seconds: 86400
+
+rule_files: []
+
+rules:
+  - sid: 1003001
+    rev: 1
+    action: alert
+    msg: "SSH probe on bastion decoy port"
+    proto: tcp
+    dport: 2222
+    payload:
+      pattern: "SSH-"
+      encoding: ascii
+      depth: 64
+    threshold:
+      track: by_src
+      count: 10
+      seconds: 60
+
+watchdog_seconds: 15

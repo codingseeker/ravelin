@@ -11,6 +11,7 @@ from . import nft
 from .denylist import load_ips
 from .errors import NftError, ValidationError
 from .listeners import active_ssh_connection
+from .preflight import run_preflight
 from .rules import compile_rules, load_compiled_rules
 from .schema import load_policy
 from .util import atomic_write, ensure_parent, log_json, read_text_if_exists, stable_json
@@ -35,6 +36,7 @@ class ApplyOptions:
     confirm_timeout: int = 0
     rollback_path: str = None
     preserve_active_ssh: bool = False
+    strict_preflight: bool = False
 
 
 @dataclass
@@ -183,21 +185,41 @@ def _report(target, status, reason, extra=None):
     return result
 
 
-def _validation_report(target):
+def _validation_report(target, nft_path="nft"):
+    pf = run_preflight(target.policy, nft_path=nft_path)
+    warnings = list(target.policy.warnings)
+    warnings.extend(pf.get("warnings", []))
     return {
         "event": "validate",
         "ok": True,
         "schema_version": 2,
+        "profile": target.policy.profile,
         "rules": len(target.rules),
         "engine": target.policy.engine.enabled,
         "honeypot": target.policy.honeypot.enabled,
         "autoblock": target.policy.autoblock.enabled,
-        "warnings": list(target.policy.warnings),
+        "warnings": warnings,
+        "preflight": {
+            "socket_conflicts": pf["socket_conflicts"],
+            "firewall_managers": pf["firewall_managers"],
+            "errors": pf["errors"],
+        },
     }
 
 
 def validate(options):
-    return _validation_report(build_target(options))
+    return _validation_report(build_target(options), nft_path=options.nft_path)
+
+
+def preflight(options, listener_probe=None, runner=None, path_exists=None):
+    target = build_target(options)
+    return run_preflight(
+        target.policy,
+        nft_path=options.nft_path,
+        listener_probe=listener_probe,
+        runner=runner,
+        path_exists=path_exists,
+    )
 
 
 def _diff_chains(current_chains, target_chains):
@@ -347,7 +369,7 @@ def _verify_applied_table(nft_path):
 def apply(options):
     initial = build_target(options)
     if options.validate_only:
-        return _validation_report(initial)
+        return _validation_report(initial, nft_path=options.nft_path)
     if options.dry_run:
         return {
             "event": "apply_rules",
@@ -355,6 +377,15 @@ def apply(options):
             "reason": "not applied",
             "ruleset": initial.ruleset,
         }
+
+    if options.strict_preflight:
+        pf = run_preflight(initial.policy, nft_path=options.nft_path)
+        if pf["errors"] or pf["firewall_managers"]:
+            reasons = pf["errors"] + [
+                f"conflicting firewall manager: {m['manager']}"
+                for m in pf["firewall_managers"]
+            ]
+            raise ValidationError("pre-flight failed: " + "; ".join(reasons))
 
     with exclusive_lock(initial.paths.lock):
         target = build_target(options)

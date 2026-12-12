@@ -14,16 +14,17 @@ from unittest import mock
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
 
-from snorpy import cli, listeners, nft
+from snorpy import cli, denylist, listeners, nft, preflight
 from snorpy.correlate import Correlator, CorrelatorConfig
 from snorpy.errors import NftError, ValidationError
-from snorpy.honeypot import Honeypot
-from snorpy.schema import load_policy, validate_policy_doc
+from snorpy.honeypot import Honeypot, resolve_banner
+from snorpy.schema import MAX_BANNER_BYTES, load_policy, validate_policy_doc
 from snorpy.sync import (
     ApplyOptions,
     apply,
     build_target,
     confirm_apply,
+    preflight as sync_preflight,
     rollback_apply,
 )
 from test_sync import FAKE_NFT
@@ -61,7 +62,13 @@ def base_server_doc():
 
 class ServerProfileAndGuardTests(unittest.TestCase):
     def test_bundled_server_presets_are_valid_and_default_deny(self):
-        for name in ("server-edge.yaml", "server-internal.yaml"):
+        for name in (
+            "server-edge.yaml",
+            "server-internal.yaml",
+            "edge-web.yaml",
+            "app-node.yaml",
+            "bastion.yaml",
+        ):
             preset_path = ROOT / "profiles" / name
             policy = load_policy(str(preset_path))
             self.assertEqual(policy.default_policy, "drop")
@@ -342,6 +349,55 @@ class SafeApplyAndRollbackTests(unittest.TestCase):
         self.assertEqual(rc, 4)
         self.assertNotIn("9000", self.state.read_text(encoding="utf-8"))
 
+    def test_preflight_detects_socket_and_firewall_manager_conflicts(self):
+        policy = validate_policy_doc(base_server_doc())
+
+        def fake_run(cmd, timeout=2):
+            if cmd[:2] == ["systemctl", "is-active"] and cmd[2] in ("firewalld", "ufw"):
+                return 0, "active\n", ""
+            if cmd[1:] == ["list", "tables"]:
+                return 0, "table ip docker\ntable inet firewalld\n", ""
+            return 3, "", ""
+
+        def fake_exists(path):
+            return path in ("/run/docker.sock", "/run/ufw.lock")
+
+        report = preflight.run_preflight(
+            policy,
+            nft_path="nft",
+            listener_probe=lambda: [("0.0.0.0", 2222)],
+            runner=fake_run,
+            path_exists=fake_exists,
+        )
+        self.assertTrue(report["ok"])  # collision_policy=skip warns instead of erroring
+        self.assertTrue(report["has_conflicts"])
+        managers = {item["manager"] for item in report["firewall_managers"]}
+        self.assertEqual(managers, {"firewalld", "ufw", "docker"})
+        self.assertEqual(len(report["socket_conflicts"]), 1)
+
+        with mock.patch("snorpy.sync.run_preflight", return_value=report):
+            with self.assertRaises(ValidationError):
+                apply(self.options(strict_preflight=True))
+
+    def test_cli_revert_after_spawns_detached_timer_or_confirms(self):
+        apply(self.options())
+        self.write_policy(tcp=[22, 80, 9001])
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch("snorpy.cli._spawn_revert_timer") as spawn_mock:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = cli.main([
+                    "apply",
+                    "--policy", str(self.policy),
+                    "--nft", str(self.nft),
+                    "--revert-after", "15",
+                ])
+        self.assertEqual(rc, 0)
+        spawn_mock.assert_called_once()
+        payload = json.loads(err.getvalue().splitlines()[-1])
+        self.assertTrue(payload["pending_confirmation"])
+        self.assertEqual(payload["confirm_timeout"], 15)
+
 
 class ListenersHoneypotAndBoundsTests(unittest.TestCase):
     def test_parse_proc_net_tcp_v4_and_v6(self):
@@ -500,6 +556,152 @@ class ListenersHoneypotAndBoundsTests(unittest.TestCase):
                 for i in range(6):
                     worker.add(f"203.0.113.{100 + i}", "honeypot", now=1000.0)
                 self.assertTrue(pathlib.Path(str(event_log) + ".1").exists())
+
+    def test_banner_profiles_and_length_bounds(self):
+        doc = base_server_doc()
+        doc["honeypot"]["banner_profile"] = "redis"
+        doc["honeypot"].pop("banner", None)
+        parsed = validate_policy_doc(doc)
+        self.assertEqual(parsed.honeypot.banner, "-ERR operation not permitted")
+
+        doc_bad_prof = base_server_doc()
+        doc_bad_prof["honeypot"]["banner_profile"] = "unknown"
+        with self.assertRaises(ValidationError):
+            validate_policy_doc(doc_bad_prof)
+
+        doc_long = base_server_doc()
+        doc_long["honeypot"]["banner"] = "A" * (MAX_BANNER_BYTES + 10)
+        with self.assertRaises(ValidationError):
+            validate_policy_doc(doc_long)
+
+        doc_ctrl = base_server_doc()
+        doc_ctrl["honeypot"]["banner"] = "SSH-\x07"
+        with self.assertRaises(ValidationError):
+            validate_policy_doc(doc_ctrl)
+
+        bounded = resolve_banner("X" * 500)
+        self.assertLessEqual(len(bounded), MAX_BANNER_BYTES)
+        self.assertTrue(bounded.endswith(b"\r\n"))
+
+    def test_subnet_dampening_and_escalation_v4_v6(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            hp_log = base / "hp.jsonl"
+            alerts_log = base / "alerts.jsonl"
+            denylist_path = base / "denylist.json"
+            event_log = base / "blocks.jsonl"
+            hp_log.write_text("", encoding="utf-8")
+            alerts_log.write_text("", encoding="utf-8")
+
+            with contextlib.redirect_stderr(io.StringIO()):
+                # Mode 1: dampen churn without /24 escalation.
+                cap_worker = Correlator(CorrelatorConfig(
+                    honeypot_log=str(hp_log), alerts_log=str(alerts_log),
+                    output_path=str(denylist_path), event_log=str(event_log),
+                    ttl=120, max_entries=50, allowlist=(),
+                    sources=("honeypot",), block_on_honeypot_tag=False,
+                    dry_run=False, apply_enabled=False, apply_interval=5.0,
+                    policy_path="/etc/ravelin/policy.yaml",
+                    subnet_dampen_threshold=3, subnet_window_seconds=300,
+                    subnet_escalate=False,
+                ))
+                self.assertTrue(cap_worker.add("203.0.113.10", "honeypot", now=1000.0))
+                self.assertTrue(cap_worker.add("203.0.113.11", "honeypot", now=1001.0))
+                self.assertFalse(cap_worker.add("203.0.113.12", "honeypot", now=1002.0))
+                self.assertEqual(len(cap_worker.entries), 2)
+
+                # Mode 2: escalate /24 and /64 subnets safely while preserving admin CIDRs.
+                esc_worker = Correlator(CorrelatorConfig(
+                    honeypot_log=str(hp_log), alerts_log=str(alerts_log),
+                    output_path=str(denylist_path), event_log=str(event_log),
+                    ttl=120, max_entries=50, allowlist=(),
+                    sources=("honeypot",), block_on_honeypot_tag=False,
+                    dry_run=False, apply_enabled=False, apply_interval=5.0,
+                    policy_path="/etc/ravelin/policy.yaml",
+                    admin_allow_cidrs=("198.51.100.1/32",),
+                    subnet_dampen_threshold=3, subnet_window_seconds=300,
+                    subnet_escalate=True,
+                ))
+                esc_worker.add("203.0.113.10", "honeypot", now=1000.0)
+                esc_worker.add("203.0.113.11", "honeypot", now=1001.0)
+                esc_worker.add("203.0.113.12", "honeypot", now=1002.0)
+                self.assertIn("203.0.113.0/24", esc_worker.entries)
+                self.assertNotIn("203.0.113.10", esc_worker.entries)
+
+                # IPv6 /64 escalation
+                esc_worker.add("2001:db8:dead::1", "honeypot", now=1000.0)
+                esc_worker.add("2001:db8:dead::2", "honeypot", now=1001.0)
+                esc_worker.add("2001:db8:dead::3", "honeypot", now=1002.0)
+                self.assertIn("2001:db8:dead::/64", esc_worker.entries)
+
+                # Subnet containing admin_allow_cidrs (198.51.100.1/32) must NOT escalate to /24.
+                esc_worker.add("198.51.100.10", "honeypot", now=1000.0)
+                esc_worker.add("198.51.100.11", "honeypot", now=1001.0)
+                esc_worker.add("198.51.100.12", "honeypot", now=1002.0)
+                self.assertNotIn("198.51.100.0/24", esc_worker.entries)
+
+                esc_worker.write_output(now=1002.0)
+                loaded = denylist.load_ips(str(denylist_path), now=1002.0)
+                self.assertIn("203.0.113.0/24", loaded)
+                self.assertIn("2001:db8:dead::/64", loaded)
+
+    def test_repeat_offender_cooldown_and_ttl_escalation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            hp_log = base / "hp.jsonl"
+            alerts_log = base / "alerts.jsonl"
+            denylist_path = base / "denylist.json"
+            event_log = base / "blocks.jsonl"
+            hp_log.write_text("", encoding="utf-8")
+            alerts_log.write_text("", encoding="utf-8")
+
+            with contextlib.redirect_stderr(io.StringIO()):
+                worker = Correlator(CorrelatorConfig(
+                    honeypot_log=str(hp_log), alerts_log=str(alerts_log),
+                    output_path=str(denylist_path), event_log=str(event_log),
+                    ttl=60, max_entries=50, allowlist=(),
+                    sources=("honeypot",), block_on_honeypot_tag=False,
+                    dry_run=False, apply_enabled=False, apply_interval=5.0,
+                    policy_path="/etc/ravelin/policy.yaml",
+                    cooldown_seconds=30, repeat_ttl_multiplier=2,
+                    max_ttl_seconds=600,
+                ))
+                self.assertTrue(worker.add("203.0.113.88", "honeypot", now=1000.0))
+                self.assertEqual(worker.entries["203.0.113.88"].expires, 1060.0)
+                worker.dirty = False
+                # Within 30s cooldown: dampened, no churn.
+                self.assertFalse(worker.add("203.0.113.88", "honeypot", now=1010.0))
+                self.assertFalse(worker.dirty)
+
+                # Expire and re-offend -> strike 2 doubles TTL to 120s.
+                worker.evict(now=1060.0)
+                self.assertNotIn("203.0.113.88", worker.entries)
+                self.assertTrue(worker.add("203.0.113.88", "honeypot", now=1070.0))
+                self.assertEqual(worker.entries["203.0.113.88"].strikes, 2)
+                self.assertEqual(worker.entries["203.0.113.88"].expires, 1190.0)
+
+    def test_forwarding_schema_validation(self):
+        doc = base_server_doc()
+        doc["forwarding"] = {
+            "enabled": True,
+            "sources": ["alerts", "blocks"],
+            "queue_size": 128,
+            "journald": {"enabled": True},
+            "syslog": {"enabled": True, "address": "/dev/log", "tag": "ravelin"},
+            "webhook": {"enabled": True, "url": "https://siem.example/hook", "timeout_ms": 2000},
+        }
+        parsed = validate_policy_doc(doc)
+        self.assertTrue(parsed.forwarding.enabled)
+        self.assertEqual(parsed.forwarding.queue_size, 128)
+        self.assertTrue(parsed.forwarding.webhook.enabled)
+
+        doc_bad = base_server_doc()
+        doc_bad["forwarding"] = {
+            "enabled": True,
+            "webhook": {"enabled": True, "url": "ftp://invalid"},
+        }
+        with self.assertRaises(ValidationError):
+            validate_policy_doc(doc_bad)
 
 
 if __name__ == "__main__":

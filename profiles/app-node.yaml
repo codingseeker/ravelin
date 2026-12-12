@@ -1,0 +1,88 @@
+version: 2
+profile: app-node
+
+# Default-deny is mandatory.
+default_policy: drop
+
+# Private management/VPC CIDRs never blocked by autoblock/denylist.
+admin_allow_cidrs:
+  - 10.0.0.0/8
+  - 172.16.0.0/12
+  - 192.168.0.0/16
+
+protected_ports:
+  tcp: [22]
+  udp: []
+
+allow:
+  inbound_tcp: [22, 8080]
+  inbound_udp: []
+  icmp: true
+  dhcpv6: true
+
+inline_drop: []
+
+reload:
+  safe_apply: true
+  confirm_timeout_seconds: 60
+  preserve_active_ssh: true
+
+engine:
+  enabled: true
+  queue_num: 100
+  queue_bypass: true
+  max_queue_len: 4096
+  max_alerts_bytes: 52428800
+
+honeypot:
+  enabled: true
+  role: internal
+  bind: 0.0.0.0
+  ports: [2222, 6379]
+  banner_profile: redis
+  read_timeout_ms: 2000
+  max_read_bytes: 512
+  rate_limit_count: 10
+  rate_limit_window_seconds: 60
+  open_firewall: true
+  # Skip decoy ports already bound by active application services.
+  collision_policy: skip
+  max_connections: 64
+  max_log_bytes: 52428800
+
+autoblock:
+  enabled: true
+  ttl_seconds: 1800
+  max_entries: 5000
+  dry_run: false
+  allowlist: []
+  sources: [honeypot, alerts]
+  block_on_honeypot_tag: false
+  min_hits: 3
+  hit_window_seconds: 60
+  require_established: true
+  udp_min_hits: 5
+  udp_window_seconds: 60
+  max_event_log_bytes: 52428800
+  subnet_dampen_threshold: 5
+  subnet_window_seconds: 300
+  subnet_escalate: false
+  cooldown_seconds: 60
+  repeat_ttl_multiplier: 2
+  max_ttl_seconds: 43200
+
+rule_files: []
+
+rules:
+  - sid: 1002001
+    rev: 1
+    action: alert
+    msg: "Unexpected decoy connection on app-node"
+    proto: tcp
+    dport: 2222
+    threshold:
+      track: by_src
+      count: 5
+      seconds: 60
+
+watchdog_seconds: 30

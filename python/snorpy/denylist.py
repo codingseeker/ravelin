@@ -15,6 +15,7 @@ class BlockEntry:
     expires: float
     reason: str = "autoblock"
     sid: Optional[int] = None
+    strikes: int = 1
 
     def as_dict(self):
         item = {
@@ -24,12 +25,23 @@ class BlockEntry:
         }
         if self.sid is not None:
             item["sid"] = self.sid
+        if self.strikes > 1:
+            item["strikes"] = self.strikes
         return item
 
 
 def normalize_ip(value):
+    if not isinstance(value, str):
+        return None
     try:
         return str(ipaddress.ip_address(value))
+    except (TypeError, ValueError):
+        pass
+    try:
+        net = ipaddress.ip_network(value, strict=False)
+        if net.prefixlen == net.max_prefixlen:
+            return str(net.network_address)
+        return str(net)
     except (TypeError, ValueError):
         return None
 
@@ -88,7 +100,10 @@ def load_entries(path, now=None, max_entries=DEFAULT_MAX_ENTRIES):
             sid = item.get("sid")
             if not isinstance(sid, int):
                 sid = None
-            entries.append(BlockEntry(text, float(expires), reason, sid))
+            strikes = item.get("strikes", 1)
+            if not isinstance(strikes, int) or strikes < 1:
+                strikes = 1
+            entries.append(BlockEntry(text, float(expires), reason, sid, strikes))
     else:
         ips = doc.get("ips")
         if isinstance(ips, list):

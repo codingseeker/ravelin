@@ -1,6 +1,7 @@
 import argparse
 import os
 import select
+import subprocess
 import sys
 import time
 
@@ -14,6 +15,7 @@ from .sync import (
     apply,
     confirm_apply,
     diff,
+    preflight,
     report_validation_error,
     rollback_apply,
 )
@@ -38,9 +40,15 @@ def parse_apply_args(argv=None):
     _add_path_args(parser)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--validate", action="store_true")
+    parser.add_argument("--preflight", action="store_true",
+                        help="run socket and firewall manager pre-flight checks")
+    parser.add_argument("--strict-preflight", action="store_true",
+                        help="fail apply if pre-flight detects conflicting listeners or firewall managers")
     parser.add_argument("--no-panic", action="store_true")
     parser.add_argument("--safe-apply", action="store_true")
     parser.add_argument("--confirm-timeout", type=int, default=60)
+    parser.add_argument("--revert-after", type=int, default=0,
+                        help="staged apply: auto-revert after N seconds unless confirmed")
     parser.add_argument("--rollback-file", default=None)
     parser.add_argument("--preserve-active-ssh", action="store_true")
     parser.add_argument("--wait", action="store_true",
@@ -49,6 +57,8 @@ def parse_apply_args(argv=None):
                         help="confirm a pending safe-apply reload")
     parser.add_argument("--rollback", action="store_true",
                         help="roll back to the saved pre-reload ruleset")
+    parser.add_argument("--revert-timer", type=int, default=0,
+                        help=argparse.SUPPRESS)
     parser.add_argument("--version", action="version", version=__version__)
     return parser.parse_args(argv)
 
@@ -99,8 +109,44 @@ def _wait_for_confirmation(options, timeout_seconds):
     return 4
 
 
+def _spawn_revert_timer(args, rb_path, timeout_seconds):
+    py_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cmd = [
+        sys.executable,
+        os.path.join(py_root, "apply_rules.py"),
+        "--policy", args.policy,
+        "--nft", args.nft,
+        "--revert-timer", str(timeout_seconds),
+        "--rollback-file", rb_path,
+    ]
+    if args.runtime:
+        cmd.extend(["--runtime", args.runtime])
+    if args.lock:
+        cmd.extend(["--lock", args.lock])
+    env = dict(os.environ)
+    env["PYTHONPATH"] = py_root
+    subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        env=env,
+        close_fds=True,
+    )
+
+
 def main_apply(argv=None):
     args = parse_apply_args(argv)
+    if args.revert_timer > 0:
+        time.sleep(args.revert_timer)
+        if args.rollback_file and not os.path.exists(args.rollback_file):
+            return 0
+        try:
+            rollback_apply(_options_from_args(args, rollback_path=args.rollback_file))
+        except (SnorpyError, OSError):
+            return 3
+        return 0
     if args.confirm and args.rollback:
         sys.stderr.write("apply: use only one of --confirm or --rollback\n")
         return 2
@@ -114,16 +160,25 @@ def main_apply(argv=None):
                              + (["--runtime", args.runtime] if args.runtime else [])
                              + (["--lock", args.lock] if args.lock else [])
                              + (["--rollback-file", args.rollback_file] if args.rollback_file else []))
+    if args.preflight:
+        return main_preflight(
+            ["--policy", args.policy, "--nft", args.nft]
+            + (["--strict"] if args.strict_preflight else [])
+        )
+
+    safe_apply = args.safe_apply or args.revert_after > 0
+    confirm_timeout = args.revert_after if args.revert_after > 0 else max(0, args.confirm_timeout)
 
     options = _options_from_args(
         args,
         dry_run=args.dry_run,
         validate_only=args.validate,
         panic_on_error=not args.no_panic,
-        safe_apply=args.safe_apply,
-        confirm_timeout=max(0, args.confirm_timeout),
+        safe_apply=safe_apply,
+        confirm_timeout=confirm_timeout,
         rollback_path=args.rollback_file,
         preserve_active_ssh=args.preserve_active_ssh,
+        strict_preflight=args.strict_preflight,
     )
     try:
         report = apply(options)
@@ -157,12 +212,30 @@ def main_apply(argv=None):
         sys.stdout.write(stable_json(report.get("ruleset", {}), indent=2))
         return 0
     log_json(report)
-    if args.wait and report.get("pending_confirmation"):
-        wait_options = _options_from_args(
-            args,
-            rollback_path=report.get("rollback_path") or args.rollback_file,
-        )
-        return _wait_for_confirmation(wait_options, args.confirm_timeout)
+    if report.get("pending_confirmation"):
+        rb_path = report.get("rollback_path") or args.rollback_file
+        if args.wait:
+            wait_options = _options_from_args(args, rollback_path=rb_path)
+            return _wait_for_confirmation(wait_options, confirm_timeout)
+        if args.revert_after > 0 and rb_path:
+            _spawn_revert_timer(args, rb_path, args.revert_after)
+    return 0
+
+
+def main_preflight(argv=None):
+    parser = argparse.ArgumentParser(description="check listening socket and firewall manager conflicts")
+    _add_path_args(parser)
+    parser.add_argument("--strict", action="store_true")
+    args = parser.parse_args(argv)
+    options = _options_from_args(args, validate_only=True, panic_on_error=False)
+    try:
+        report = preflight(options)
+    except (ValidationError, SnorpyError, OSError) as exc:
+        sys.stdout.write(stable_json({"event": "preflight", "ok": False, "error": str(exc)}, indent=2))
+        return 1
+    sys.stdout.write(stable_json(report, indent=2))
+    if not report["ok"] or (args.strict and report["has_conflicts"]):
+        return 1
     return 0
 
 
@@ -299,7 +372,8 @@ def parse_honeypot_args(argv=None):
     parser.add_argument("--bind", default="0.0.0.0")
     parser.add_argument("--ports", type=parse_ports, default=[2222])
     parser.add_argument("--log", default="/var/log/ravelin/honeypot.jsonl")
-    parser.add_argument("--banner", default="SSH-2.0-OpenSSH_9.3")
+    parser.add_argument("--banner", default=None)
+    parser.add_argument("--banner-profile", default="")
     parser.add_argument("--read-timeout-ms", type=int, default=2000)
     parser.add_argument("--max-read-bytes", type=int, default=512)
     parser.add_argument("--rate-limit-count", type=int, default=10)
@@ -325,14 +399,12 @@ def main_honeypot(argv=None):
     if not check_log_path(args.log):
         return 2
     set_process_name("snorpy-honeypot")
-    banner = args.banner.encode("utf-8")
-    if not banner.endswith(b"\n"):
-        banner += b"\r\n"
     service = Honeypot(
         bind=args.bind,
         ports=args.ports,
         log_path=args.log,
-        banner=banner,
+        banner=args.banner,
+        banner_profile=args.banner_profile,
         read_timeout=args.read_timeout_ms / 1000.0,
         max_read=args.max_read_bytes,
         rate_limit=args.rate_limit_count,
@@ -374,6 +446,16 @@ def parse_correlate_args(argv=None):
     parser.add_argument("--udp-min-hits", type=int, default=None)
     parser.add_argument("--udp-window-seconds", type=int, default=None)
     parser.add_argument("--max-event-log-bytes", type=int, default=None)
+    parser.add_argument("--subnet-dampen-threshold", type=int, default=None)
+    parser.add_argument("--subnet-window-seconds", type=int, default=None)
+    parser.add_argument(
+        "--subnet-escalate",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
+    parser.add_argument("--cooldown-seconds", type=int, default=None)
+    parser.add_argument("--repeat-ttl-multiplier", type=int, default=None)
+    parser.add_argument("--max-ttl-seconds", type=int, default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--no-apply", action="store_true")
     parser.add_argument("--apply-interval", type=float, default=5.0)
@@ -419,10 +501,42 @@ def main_correlate(argv=None):
         if args.max_event_log_bytes is not None
         else policy.autoblock.max_event_log_bytes
     )
+    subnet_dampen_threshold = (
+        args.subnet_dampen_threshold
+        if args.subnet_dampen_threshold is not None
+        else policy.autoblock.subnet_dampen_threshold
+    )
+    subnet_window_seconds = (
+        args.subnet_window_seconds
+        if args.subnet_window_seconds is not None
+        else policy.autoblock.subnet_window_seconds
+    )
+    subnet_escalate = (
+        args.subnet_escalate
+        if args.subnet_escalate is not None
+        else policy.autoblock.subnet_escalate
+    )
+    cooldown_seconds = (
+        args.cooldown_seconds
+        if args.cooldown_seconds is not None
+        else policy.autoblock.cooldown_seconds
+    )
+    repeat_ttl_multiplier = (
+        args.repeat_ttl_multiplier
+        if args.repeat_ttl_multiplier is not None
+        else policy.autoblock.repeat_ttl_multiplier
+    )
+    max_ttl_seconds = (
+        args.max_ttl_seconds
+        if args.max_ttl_seconds is not None
+        else policy.autoblock.max_ttl_seconds
+    )
     if (ttl <= 0 or max_entries <= 0 or args.apply_interval <= 0
             or min_hits <= 0 or hit_window <= 0
             or udp_min_hits <= 0 or udp_window <= 0
-            or max_event_log_bytes <= 0):
+            or max_event_log_bytes <= 0 or subnet_window_seconds <= 0
+            or repeat_ttl_multiplier < 1 or max_ttl_seconds <= 0
+            or subnet_dampen_threshold < 0 or cooldown_seconds < 0):
         log_json({
             "event": "correlator_start",
             "status": "validation_error",
@@ -474,6 +588,12 @@ def main_correlate(argv=None):
         udp_window_seconds=udp_window,
         admin_allow_cidrs=policy.admin_allow_cidrs,
         max_event_log_bytes=max_event_log_bytes,
+        subnet_dampen_threshold=subnet_dampen_threshold,
+        subnet_window_seconds=subnet_window_seconds,
+        subnet_escalate=subnet_escalate,
+        cooldown_seconds=cooldown_seconds,
+        repeat_ttl_multiplier=repeat_ttl_multiplier,
+        max_ttl_seconds=max_ttl_seconds,
     )
     return Correlator(config).run()
 
@@ -482,7 +602,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="snorpy control plane")
     parser.add_argument(
         "command",
-        choices=("apply", "validate", "diff", "confirm", "rollback", "honeypot", "correlate"),
+        choices=("apply", "validate", "diff", "preflight", "confirm", "rollback", "honeypot", "correlate"),
     )
     args, rest = parser.parse_known_args(argv)
     if args.command == "apply":
@@ -491,6 +611,8 @@ def main(argv=None):
         return main_validate(rest)
     if args.command == "diff":
         return main_diff(rest)
+    if args.command == "preflight":
+        return main_preflight(rest)
     if args.command == "confirm":
         return main_confirm(rest)
     if args.command == "rollback":

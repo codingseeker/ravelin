@@ -18,33 +18,62 @@ from .util import (
 
 POLICY_VERSION = 2
 DEFAULT_MAX_LOG_BYTES = 50 * 1024 * 1024
-PROFILES = ("standard", "server", "server-edge", "server-internal")
+MAX_BANNER_BYTES = 256
+PROFILES = (
+    "standard",
+    "server",
+    "server-edge",
+    "server-internal",
+    "edge-web",
+    "app-node",
+    "bastion",
+)
+
+
+def is_server_profile(profile):
+    return profile != "standard"
 HONEYPOT_ROLES = ("generic", "edge", "internal", "bastion")
 COLLISION_POLICIES = ("fail", "skip")
+BANNER_PROFILES = {
+    "openssh": "SSH-2.0-OpenSSH_9.3",
+    "http": "HTTP/1.1 400 Bad Request\r\nServer: nginx\r\nConnection: close\r\n\r\n",
+    "redis": "-ERR operation not permitted",
+    "telnet": "Ubuntu 24.04 LTS\r\nlogin: ",
+    "smtp": "220 mail.local ESMTP Postfix",
+    "generic": "SSH-2.0-OpenSSH_9.3",
+}
 
 POLICY_KEYS = {
     "version", "profile", "default_policy", "allow", "engine", "honeypot",
     "autoblock", "paths", "inline_drop", "admin_allow_cidrs",
-    "protected_ports", "reload", "rules", "rule_files", "watchdog_seconds",
+    "protected_ports", "reload", "forwarding", "rules", "rule_files",
+    "watchdog_seconds",
 }
 ALLOW_KEYS = {"inbound_tcp", "inbound_udp", "icmp", "dhcpv6"}
 PROTECTED_PORT_KEYS = {"tcp", "udp"}
 RELOAD_KEYS = {"safe_apply", "confirm_timeout_seconds", "preserve_active_ssh"}
+FORWARDING_KEYS = {"enabled", "sources", "queue_size", "journald", "syslog", "webhook"}
+FORWARD_JOURNALD_KEYS = {"enabled", "socket"}
+FORWARD_SYSLOG_KEYS = {"enabled", "address", "tag"}
+FORWARD_WEBHOOK_KEYS = {"enabled", "url", "timeout_ms", "bearer_token"}
+FORWARDING_SOURCES = ("alerts", "blocks", "honeypot")
 ENGINE_KEYS = {
     "enabled", "queue_num", "queue_bypass", "max_queue_len",
     "max_alerts_bytes",
 }
 HONEYPOT_KEYS = {
-    "enabled", "bind", "ports", "banner", "read_timeout_ms",
-    "max_read_bytes", "rate_limit_count", "rate_limit_window_seconds",
-    "open_firewall", "role", "collision_policy", "max_connections",
-    "max_log_bytes",
+    "enabled", "bind", "ports", "banner", "banner_profile",
+    "read_timeout_ms", "max_read_bytes", "rate_limit_count",
+    "rate_limit_window_seconds", "open_firewall", "role",
+    "collision_policy", "max_connections", "max_log_bytes",
 }
 AUTOBLOCK_KEYS = {
     "enabled", "ttl_seconds", "max_entries", "dry_run", "allowlist",
     "sources", "block_on_honeypot_tag", "min_hits", "hit_window_seconds",
     "require_established", "udp_min_hits", "udp_window_seconds",
-    "max_event_log_bytes",
+    "max_event_log_bytes", "subnet_dampen_threshold",
+    "subnet_window_seconds", "subnet_escalate", "cooldown_seconds",
+    "repeat_ttl_multiplier", "max_ttl_seconds",
 }
 PATH_KEYS = {
     "runtime_dir", "rules", "runtime", "denylist", "fingerprint", "lock",
@@ -136,6 +165,7 @@ class HoneypotConfig:
     collision_policy: str = "fail"
     max_connections: int = 128
     max_log_bytes: int = DEFAULT_MAX_LOG_BYTES
+    banner_profile: str = ""
 
 
 @dataclass(frozen=True)
@@ -153,6 +183,43 @@ class AutoblockConfig:
     udp_min_hits: int = 3
     udp_window_seconds: int = 60
     max_event_log_bytes: int = DEFAULT_MAX_LOG_BYTES
+    subnet_dampen_threshold: int = 0
+    subnet_window_seconds: int = 300
+    subnet_escalate: bool = False
+    cooldown_seconds: int = 0
+    repeat_ttl_multiplier: int = 2
+    max_ttl_seconds: int = 86400
+
+
+@dataclass(frozen=True)
+class JournaldForwardConfig:
+    enabled: bool = False
+    socket: str = "/run/systemd/journal/socket"
+
+
+@dataclass(frozen=True)
+class SyslogForwardConfig:
+    enabled: bool = False
+    address: str = "/dev/log"
+    tag: str = "ravelin"
+
+
+@dataclass(frozen=True)
+class WebhookForwardConfig:
+    enabled: bool = False
+    url: str = ""
+    timeout_ms: int = 3000
+    bearer_token: str = ""
+
+
+@dataclass(frozen=True)
+class ForwardingConfig:
+    enabled: bool = False
+    sources: tuple = ("alerts", "blocks")
+    queue_size: int = 256
+    journald: JournaldForwardConfig = field(default_factory=JournaldForwardConfig)
+    syslog: SyslogForwardConfig = field(default_factory=SyslogForwardConfig)
+    webhook: WebhookForwardConfig = field(default_factory=WebhookForwardConfig)
 
 
 @dataclass
@@ -174,6 +241,7 @@ class Policy:
     admin_allow_cidrs: tuple = ()
     protected_ports: ProtectedPorts = field(default_factory=ProtectedPorts)
     reload: ReloadConfig = field(default_factory=ReloadConfig)
+    forwarding: ForwardingConfig = field(default_factory=ForwardingConfig)
     warnings: List[str] = field(default_factory=list)
 
     def effective_allowlist(self):
@@ -205,6 +273,7 @@ class Policy:
                 "bind": self.honeypot.bind,
                 "ports": list(self.honeypot.ports),
                 "banner": self.honeypot.banner,
+                "banner_profile": self.honeypot.banner_profile,
                 "read_timeout_ms": self.honeypot.read_timeout_ms,
                 "max_read_bytes": self.honeypot.max_read_bytes,
                 "rate_limit_count": self.honeypot.rate_limit_count,
@@ -230,8 +299,22 @@ class Policy:
                 "udp_min_hits": self.autoblock.udp_min_hits,
                 "udp_window_seconds": self.autoblock.udp_window_seconds,
                 "max_event_log_bytes": self.autoblock.max_event_log_bytes,
+                "subnet_dampen_threshold": self.autoblock.subnet_dampen_threshold,
+                "subnet_window_seconds": self.autoblock.subnet_window_seconds,
+                "subnet_escalate": self.autoblock.subnet_escalate,
+                "cooldown_seconds": self.autoblock.cooldown_seconds,
+                "repeat_ttl_multiplier": self.autoblock.repeat_ttl_multiplier,
+                "max_ttl_seconds": self.autoblock.max_ttl_seconds,
                 "denylist_path": self.paths.denylist,
                 "event_log_path": self.paths.blocks,
+            },
+            "forwarding": {
+                "enabled": self.forwarding.enabled,
+                "sources": list(self.forwarding.sources),
+                "queue_size": self.forwarding.queue_size,
+                "journald": asdict(self.forwarding.journald),
+                "syslog": asdict(self.forwarding.syslog),
+                "webhook": asdict(self.forwarding.webhook),
             },
             "watchdog_seconds": self.watchdog_seconds,
             "rule_count": rule_count,
@@ -259,6 +342,14 @@ class Policy:
             "engine": asdict(self.engine),
             "honeypot": asdict(self.honeypot),
             "autoblock": asdict(self.autoblock),
+            "forwarding": {
+                "enabled": self.forwarding.enabled,
+                "sources": list(self.forwarding.sources),
+                "queue_size": self.forwarding.queue_size,
+                "journald": asdict(self.forwarding.journald),
+                "syslog": asdict(self.forwarding.syslog),
+                "webhook": asdict(self.forwarding.webhook),
+            },
             "watchdog_seconds": self.watchdog_seconds,
             "rules": compiled_rules,
             "denylist": sorted(denylist),
@@ -411,8 +502,24 @@ def _validate_honeypot(doc):
     ports = tuple(_port_list(doc.get("ports", [2222]), "honeypot.ports"))
     if enabled and not ports:
         raise ValidationError("honeypot.ports must not be empty when enabled")
+    banner_profile = doc.get("banner_profile", "")
+    if banner_profile is None:
+        banner_profile = ""
+    if banner_profile != "":
+        require_str(banner_profile, "honeypot.banner_profile")
+        if banner_profile not in BANNER_PROFILES:
+            raise ValidationError(
+                f"honeypot.banner_profile must be one of: {', '.join(sorted(BANNER_PROFILES))}")
+    default_banner = BANNER_PROFILES.get(banner_profile, "SSH-2.0-OpenSSH_9.3")
     banner = require_str(
-        doc.get("banner", "SSH-2.0-OpenSSH_9.3"), "honeypot.banner")
+        doc.get("banner", default_banner), "honeypot.banner")
+    if len(banner.encode("utf-8")) > MAX_BANNER_BYTES:
+        raise ValidationError(
+            f"honeypot.banner exceeds {MAX_BANNER_BYTES} bytes")
+    for ch in banner:
+        code = ord(ch)
+        if code < 32 and ch not in ("\r", "\n", "\t"):
+            raise ValidationError("honeypot.banner contains invalid control character")
     read_timeout_ms = require_int(
         doc.get("read_timeout_ms", 2000), "honeypot.read_timeout_ms",
         1, 600000)
@@ -449,6 +556,7 @@ def _validate_honeypot(doc):
         collision_policy=collision_policy,
         max_connections=max_connections,
         max_log_bytes=max_log_bytes,
+        banner_profile=banner_profile,
     )
 
 
@@ -497,6 +605,24 @@ def _validate_autoblock(doc):
     max_event_log_bytes = require_int(
         doc.get("max_event_log_bytes", DEFAULT_MAX_LOG_BYTES),
         "autoblock.max_event_log_bytes", 1024, 10**10)
+    subnet_dampen_threshold = require_int(
+        doc.get("subnet_dampen_threshold", 0),
+        "autoblock.subnet_dampen_threshold", 0, 100000)
+    subnet_window_seconds = require_int(
+        doc.get("subnet_window_seconds", 300),
+        "autoblock.subnet_window_seconds", 1, MAX_DAYS)
+    subnet_escalate = require_bool(
+        doc.get("subnet_escalate", False),
+        "autoblock.subnet_escalate")
+    cooldown_seconds = require_int(
+        doc.get("cooldown_seconds", 0),
+        "autoblock.cooldown_seconds", 0, MAX_DAYS)
+    repeat_ttl_multiplier = require_int(
+        doc.get("repeat_ttl_multiplier", 2),
+        "autoblock.repeat_ttl_multiplier", 1, 8)
+    max_ttl_seconds = require_int(
+        doc.get("max_ttl_seconds", 86400),
+        "autoblock.max_ttl_seconds", 1, MAX_DAYS)
     return AutoblockConfig(
         enabled=enabled, ttl_seconds=ttl, max_entries=max_entries,
         dry_run=dry_run, allowlist=allowlist, sources=tuple(sources),
@@ -505,6 +631,12 @@ def _validate_autoblock(doc):
         require_established=require_established,
         udp_min_hits=udp_min_hits, udp_window_seconds=udp_window,
         max_event_log_bytes=max_event_log_bytes,
+        subnet_dampen_threshold=subnet_dampen_threshold,
+        subnet_window_seconds=subnet_window_seconds,
+        subnet_escalate=subnet_escalate,
+        cooldown_seconds=cooldown_seconds,
+        repeat_ttl_multiplier=repeat_ttl_multiplier,
+        max_ttl_seconds=max_ttl_seconds,
     )
 
 
@@ -525,7 +657,7 @@ def _validate_reload(doc, profile):
         doc = {}
     require_mapping(doc, "reload")
     reject_unknown(doc, RELOAD_KEYS, "reload")
-    is_server = profile.startswith("server")
+    is_server = is_server_profile(profile)
     safe_apply = require_bool(
         doc.get("safe_apply", False), "reload.safe_apply")
     confirm_timeout = require_int(
@@ -538,6 +670,65 @@ def _validate_reload(doc, profile):
         safe_apply=safe_apply,
         confirm_timeout_seconds=confirm_timeout,
         preserve_active_ssh=preserve_active_ssh,
+    )
+
+
+def _validate_forwarding(doc):
+    if doc is None:
+        doc = {}
+    require_mapping(doc, "forwarding")
+    reject_unknown(doc, FORWARDING_KEYS, "forwarding")
+    enabled = require_bool(doc.get("enabled", False), "forwarding.enabled")
+    raw_sources = require_list(
+        doc.get("sources", ["alerts", "blocks"]), "forwarding.sources")
+    sources = []
+    for index, item in enumerate(raw_sources):
+        if item not in FORWARDING_SOURCES:
+            raise ValidationError(
+                f"forwarding.sources[{index}] must be one of: "
+                f"{', '.join(FORWARDING_SOURCES)}")
+        if item not in sources:
+            sources.append(item)
+    queue_size = require_int(
+        doc.get("queue_size", 256), "forwarding.queue_size", 16, 8192)
+
+    j_doc = doc.get("journald", {}) or {}
+    require_mapping(j_doc, "forwarding.journald")
+    reject_unknown(j_doc, FORWARD_JOURNALD_KEYS, "forwarding.journald")
+    j_enabled = require_bool(j_doc.get("enabled", False), "forwarding.journald.enabled")
+    j_socket = require_str(
+        j_doc.get("socket", "/run/systemd/journal/socket"),
+        "forwarding.journald.socket")
+    if not os.path.isabs(j_socket):
+        raise ValidationError("forwarding.journald.socket must be absolute")
+
+    s_doc = doc.get("syslog", {}) or {}
+    require_mapping(s_doc, "forwarding.syslog")
+    reject_unknown(s_doc, FORWARD_SYSLOG_KEYS, "forwarding.syslog")
+    s_enabled = require_bool(s_doc.get("enabled", False), "forwarding.syslog.enabled")
+    s_addr = require_str(s_doc.get("address", "/dev/log"), "forwarding.syslog.address")
+    s_tag = require_str(s_doc.get("tag", "ravelin"), "forwarding.syslog.tag")
+
+    w_doc = doc.get("webhook", {}) or {}
+    require_mapping(w_doc, "forwarding.webhook")
+    reject_unknown(w_doc, FORWARD_WEBHOOK_KEYS, "forwarding.webhook")
+    w_enabled = require_bool(w_doc.get("enabled", False), "forwarding.webhook.enabled")
+    w_url = require_str(w_doc.get("url", ""), "forwarding.webhook.url", allow_empty=not w_enabled)
+    if w_enabled and not (w_url.startswith("http://") or w_url.startswith("https://")):
+        raise ValidationError("forwarding.webhook.url must start with http:// or https://")
+    w_timeout = require_int(
+        w_doc.get("timeout_ms", 3000), "forwarding.webhook.timeout_ms", 100, 30000)
+    w_token = require_str(
+        w_doc.get("bearer_token", ""), "forwarding.webhook.bearer_token", allow_empty=True)
+
+    return ForwardingConfig(
+        enabled=enabled,
+        sources=tuple(sources),
+        queue_size=queue_size,
+        journald=JournaldForwardConfig(enabled=j_enabled, socket=j_socket),
+        syslog=SyslogForwardConfig(enabled=s_enabled, address=s_addr, tag=s_tag),
+        webhook=WebhookForwardConfig(
+            enabled=w_enabled, url=w_url, timeout_ms=w_timeout, bearer_token=w_token),
     )
 
 
@@ -562,7 +753,7 @@ def _validate_admin_and_port_guards(
     profile, tcp, udp, inline_drop, admin_allow_cidrs,
     protected_ports, honeypot, rules,
 ):
-    if profile.startswith("server") and not (protected_ports.tcp or protected_ports.udp):
+    if is_server_profile(profile) and not (protected_ports.tcp or protected_ports.udp):
         raise ValidationError(
             "server profile requires at least one port in protected_ports")
 
@@ -652,6 +843,7 @@ def validate_policy_doc(doc, source="<policy>", pcre2_enabled=None):
         doc.get("admin_allow_cidrs", []), "admin_allow_cidrs"))
     protected_ports = _validate_protected_ports(doc.get("protected_ports"))
     reload_cfg = _validate_reload(doc.get("reload"), profile)
+    forwarding_cfg = _validate_forwarding(doc.get("forwarding"))
     engine = _validate_engine(doc.get("engine"))
     honeypot = _validate_honeypot(doc.get("honeypot"))
     autoblock = _validate_autoblock(doc.get("autoblock"))
@@ -686,6 +878,7 @@ def validate_policy_doc(doc, source="<policy>", pcre2_enabled=None):
         admin_allow_cidrs=admin_allow_cidrs,
         protected_ports=protected_ports,
         reload=reload_cfg,
+        forwarding=forwarding_cfg,
         warnings=warnings,
     )
 

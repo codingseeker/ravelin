@@ -18,6 +18,7 @@ import (
 
 	"github.com/codingseeker/ravelin/internal/api"
 	"github.com/codingseeker/ravelin/internal/firewall"
+	"github.com/codingseeker/ravelin/internal/forwarder"
 	"github.com/codingseeker/ravelin/internal/runtimeconfig"
 	"github.com/fsnotify/fsnotify"
 )
@@ -55,6 +56,7 @@ type Manager struct {
 	engine     *Managed
 	honeypot   *Managed
 	correlator *Managed
+	forwarder  *forwarder.Forwarder
 
 	watcher       *fsnotify.Watcher
 	stopCh        chan struct{}
@@ -356,6 +358,9 @@ func (m *Manager) honeypotCommand() (*exec.Cmd, error) {
 		"--rate-limit-count", strconv.Itoa(cfg.Honeypot.RateLimitCount),
 		"--rate-limit-window-seconds", strconv.Itoa(cfg.Honeypot.RateLimitWindowSeconds),
 	}
+	if cfg.Honeypot.BannerProfile != "" {
+		args = append(args, "--banner-profile", cfg.Honeypot.BannerProfile)
+	}
 	if cfg.Honeypot.Role != "" {
 		args = append(args, "--role", cfg.Honeypot.Role)
 	}
@@ -419,6 +424,24 @@ func (m *Manager) correlatorCommand() (*exec.Cmd, error) {
 	}
 	if cfg.Autoblock.MaxEventLogBytes > 0 {
 		args = append(args, "--max-event-log-bytes", strconv.FormatInt(cfg.Autoblock.MaxEventLogBytes, 10))
+	}
+	if cfg.Autoblock.SubnetDampenThreshold > 0 {
+		args = append(args, "--subnet-dampen-threshold", strconv.Itoa(cfg.Autoblock.SubnetDampenThreshold))
+	}
+	if cfg.Autoblock.SubnetWindowSeconds > 0 {
+		args = append(args, "--subnet-window-seconds", strconv.Itoa(cfg.Autoblock.SubnetWindowSeconds))
+	}
+	if cfg.Autoblock.SubnetEscalate {
+		args = append(args, "--subnet-escalate")
+	}
+	if cfg.Autoblock.CooldownSeconds > 0 {
+		args = append(args, "--cooldown-seconds", strconv.Itoa(cfg.Autoblock.CooldownSeconds))
+	}
+	if cfg.Autoblock.RepeatTTLMultiplier > 0 {
+		args = append(args, "--repeat-ttl-multiplier", strconv.Itoa(cfg.Autoblock.RepeatTTLMultiplier))
+	}
+	if cfg.Autoblock.MaxTTLSeconds > 0 {
+		args = append(args, "--max-ttl-seconds", strconv.Itoa(cfg.Autoblock.MaxTTLSeconds))
 	}
 	if cfg.Autoblock.RequireEstablished {
 		args = append(args, "--require-established")
@@ -505,11 +528,37 @@ func NewWithOptions(opts Options) (*Manager, error) {
 	manager.engine = newManaged("engine", manager.engineCommand)
 	manager.honeypot = newManaged("honeypot", manager.honeypotCommand)
 	manager.correlator = newManaged("correlator", manager.correlatorCommand)
+	manager.forwarder = forwarder.New(runtime.Forwarding, runtime.Paths)
 	return manager, nil
+}
+
+func (m *Manager) emitAudit(event string, extra map[string]any) {
+	m.mu.Lock()
+	fwd := m.forwarder
+	m.mu.Unlock()
+	if fwd == nil {
+		return
+	}
+	payload := map[string]any{
+		"ts":    time.Now().UTC().Format(time.RFC3339),
+		"event": event,
+	}
+	for k, v := range extra {
+		payload[k] = v
+	}
+	if raw, err := json.Marshal(payload); err == nil {
+		fwd.Emit("audit", string(raw))
+	}
 }
 
 func (m *Manager) Start() error {
 	cfg := m.snapshot()
+	m.mu.Lock()
+	fwd := m.forwarder
+	m.mu.Unlock()
+	if fwd != nil {
+		fwd.Start()
+	}
 	if cfg.Engine.Enabled {
 		if err := m.engine.Start(); err != nil {
 			return err
@@ -781,6 +830,7 @@ func (m *Manager) ReloadWithOptions(safe *bool, confirmTimeout int) (api.ReloadR
 		m.reloadState.ConfirmDeadline = ""
 	}
 	m.reloadMu.Unlock()
+	m.emitAudit("policy_reload", map[string]any{"pending_confirmation": pending})
 
 	return api.ReloadResult{
 		Output:              output,
@@ -827,6 +877,9 @@ func (m *Manager) ConfirmReload() (string, error) {
 		m.reloadState.LastError = ""
 	}
 	m.reloadMu.Unlock()
+	if err == nil {
+		m.emitAudit("policy_confirm", map[string]any{"status": "ok"})
+	}
 	return output, err
 }
 
@@ -866,6 +919,7 @@ func (m *Manager) Rollback() (string, error) {
 	m.reloadState.LastError = ""
 	m.reloadState.RollbackCount++
 	m.reloadMu.Unlock()
+	m.emitAudit("policy_rollback", map[string]any{"status": "rolled_back"})
 	return output, nil
 }
 
@@ -882,9 +936,10 @@ func (m *Manager) reconcile() error {
 	engineChanged := !reflect.DeepEqual(old.Engine, fresh.Engine)
 	honeypotChanged := !reflect.DeepEqual(old.Honeypot, fresh.Honeypot)
 	correlatorChanged := !reflect.DeepEqual(old.Autoblock, fresh.Autoblock)
+	forwardingChanged := !reflect.DeepEqual(old.Forwarding, fresh.Forwarding) || !reflect.DeepEqual(old.Paths, fresh.Paths)
 
 	m.mu.Lock()
-	oldEngine, oldHoneypot, oldCorrelator := m.engine, m.honeypot, m.correlator
+	oldEngine, oldHoneypot, oldCorrelator, oldForwarder := m.engine, m.honeypot, m.correlator, m.forwarder
 	if engineChanged {
 		m.engine = newManaged("engine", m.engineCommand)
 	}
@@ -894,8 +949,22 @@ func (m *Manager) reconcile() error {
 	if correlatorChanged {
 		m.correlator = newManaged("correlator", m.correlatorCommand)
 	}
+	var newForwarder *forwarder.Forwarder
+	if forwardingChanged {
+		newForwarder = forwarder.New(fresh.Forwarding, fresh.Paths)
+		m.forwarder = newForwarder
+	}
 	engine, honeypot, correlator := m.engine, m.honeypot, m.correlator
 	m.mu.Unlock()
+
+	if forwardingChanged {
+		if oldForwarder != nil {
+			oldForwarder.Stop()
+		}
+		if newForwarder != nil {
+			newForwarder.Start()
+		}
+	}
 
 	if engineChanged {
 		oldEngine.Stop()
@@ -940,8 +1009,11 @@ func (m *Manager) Stop() {
 		_ = m.watcher.Close()
 	}
 	m.mu.Lock()
-	engine, honeypot, correlator := m.engine, m.honeypot, m.correlator
+	engine, honeypot, correlator, fwd := m.engine, m.honeypot, m.correlator, m.forwarder
 	m.mu.Unlock()
+	if fwd != nil {
+		fwd.Stop()
+	}
 	if engine != nil {
 		engine.Stop()
 	}
@@ -1159,6 +1231,13 @@ func (m *Manager) Metrics() api.Metrics {
 	fwStatus := firewall.Check(ctx, m.nftPath)
 
 	activeDenylist := countActiveDenylist(cfg.Paths.Denylist, float64(time.Now().Unix()))
+	var fwdStats forwarder.Stats
+	m.mu.Lock()
+	fwd := m.forwarder
+	m.mu.Unlock()
+	if fwd != nil {
+		fwdStats = fwd.Stats()
+	}
 	return api.Metrics{
 		PacketsInspected:    packetsInspected,
 		AlertsEmitted:       alertsEmitted,
@@ -1182,6 +1261,12 @@ func (m *Manager) Metrics() api.Metrics {
 			LastSuccess:         rel.LastStatus != "error",
 			EngineReloads:       engineReloads,
 			EngineReloadErrors:  engineReloadErrors,
+		},
+		Forwarding: api.ForwardingMetrics{
+			Enabled:   fwdStats.Enabled,
+			Forwarded: fwdStats.Forwarded,
+			Dropped:   fwdStats.Dropped,
+			Errors:    fwdStats.Errors,
 		},
 	}
 }

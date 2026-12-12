@@ -36,6 +36,7 @@ type Honeypot struct {
 	Bind                   string `json:"bind"`
 	Ports                  []int  `json:"ports"`
 	Banner                 string `json:"banner"`
+	BannerProfile          string `json:"banner_profile"`
 	ReadTimeoutMS          int    `json:"read_timeout_ms"`
 	MaxReadBytes           int    `json:"max_read_bytes"`
 	RateLimitCount         int    `json:"rate_limit_count"`
@@ -49,21 +50,27 @@ type Honeypot struct {
 }
 
 type Autoblock struct {
-	Enabled            bool     `json:"enabled"`
-	TTLSeconds         int      `json:"ttl_seconds"`
-	MaxEntries         int      `json:"max_entries"`
-	DryRun             bool     `json:"dry_run"`
-	Allowlist          []string `json:"allowlist"`
-	Sources            []string `json:"sources"`
-	BlockOnHoneypotTag bool     `json:"block_on_honeypot_tag"`
-	MinHits            int      `json:"min_hits"`
-	HitWindowSeconds   int      `json:"hit_window_seconds"`
-	RequireEstablished bool     `json:"require_established"`
-	UDPMinHits         int      `json:"udp_min_hits"`
-	UDPWindowSeconds   int      `json:"udp_window_seconds"`
-	MaxEventLogBytes   int64    `json:"max_event_log_bytes"`
-	DenylistPath       string   `json:"denylist_path"`
-	EventLogPath       string   `json:"event_log_path"`
+	Enabled               bool     `json:"enabled"`
+	TTLSeconds            int      `json:"ttl_seconds"`
+	MaxEntries            int      `json:"max_entries"`
+	DryRun                bool     `json:"dry_run"`
+	Allowlist             []string `json:"allowlist"`
+	Sources               []string `json:"sources"`
+	BlockOnHoneypotTag    bool     `json:"block_on_honeypot_tag"`
+	MinHits               int      `json:"min_hits"`
+	HitWindowSeconds      int      `json:"hit_window_seconds"`
+	RequireEstablished    bool     `json:"require_established"`
+	UDPMinHits            int      `json:"udp_min_hits"`
+	UDPWindowSeconds      int      `json:"udp_window_seconds"`
+	MaxEventLogBytes      int64    `json:"max_event_log_bytes"`
+	SubnetDampenThreshold int      `json:"subnet_dampen_threshold"`
+	SubnetWindowSeconds   int      `json:"subnet_window_seconds"`
+	SubnetEscalate        bool     `json:"subnet_escalate"`
+	CooldownSeconds       int      `json:"cooldown_seconds"`
+	RepeatTTLMultiplier   int      `json:"repeat_ttl_multiplier"`
+	MaxTTLSeconds         int      `json:"max_ttl_seconds"`
+	DenylistPath          string   `json:"denylist_path"`
+	EventLogPath          string   `json:"event_log_path"`
 }
 
 type ProtectedPorts struct {
@@ -77,20 +84,48 @@ type ReloadConfig struct {
 	PreserveActiveSSH     bool `json:"preserve_active_ssh"`
 }
 
+type JournaldForwardConfig struct {
+	Enabled bool   `json:"enabled"`
+	Socket  string `json:"socket"`
+}
+
+type SyslogForwardConfig struct {
+	Enabled bool   `json:"enabled"`
+	Address string `json:"address"`
+	Tag     string `json:"tag"`
+}
+
+type WebhookForwardConfig struct {
+	Enabled     bool   `json:"enabled"`
+	URL         string `json:"url"`
+	TimeoutMS   int    `json:"timeout_ms"`
+	BearerToken string `json:"bearer_token"`
+}
+
+type ForwardingConfig struct {
+	Enabled   bool                  `json:"enabled"`
+	Sources   []string              `json:"sources"`
+	QueueSize int                   `json:"queue_size"`
+	Journald  JournaldForwardConfig `json:"journald"`
+	Syslog    SyslogForwardConfig   `json:"syslog"`
+	Webhook   WebhookForwardConfig  `json:"webhook"`
+}
+
 type Runtime struct {
-	Version         int            `json:"version"`
-	Profile         string         `json:"profile"`
-	PolicyPath      string         `json:"policy_path"`
-	Paths           Paths          `json:"paths"`
-	AdminAllowCIDRs []string       `json:"admin_allow_cidrs"`
-	ProtectedPorts  ProtectedPorts `json:"protected_ports"`
-	Reload          ReloadConfig   `json:"reload"`
-	Engine          Engine         `json:"engine"`
-	Honeypot        Honeypot       `json:"honeypot"`
-	Autoblock       Autoblock      `json:"autoblock"`
-	WatchdogSeconds int            `json:"watchdog_seconds"`
-	RuleCount       int            `json:"rule_count"`
-	Fingerprint     string         `json:"fingerprint"`
+	Version         int              `json:"version"`
+	Profile         string           `json:"profile"`
+	PolicyPath      string           `json:"policy_path"`
+	Paths           Paths            `json:"paths"`
+	AdminAllowCIDRs []string         `json:"admin_allow_cidrs"`
+	ProtectedPorts  ProtectedPorts   `json:"protected_ports"`
+	Reload          ReloadConfig     `json:"reload"`
+	Forwarding      ForwardingConfig `json:"forwarding"`
+	Engine          Engine           `json:"engine"`
+	Honeypot        Honeypot         `json:"honeypot"`
+	Autoblock       Autoblock        `json:"autoblock"`
+	WatchdogSeconds int              `json:"watchdog_seconds"`
+	RuleCount       int              `json:"rule_count"`
+	Fingerprint     string           `json:"fingerprint"`
 }
 
 func Load(path string) (Runtime, error) {

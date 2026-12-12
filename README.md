@@ -114,9 +114,10 @@ under `/opt/ravelin/python/snorpy`, wrappers under `/opt/ravelin/python`,
 server presets under `/opt/ravelin/profiles`, units under `/etc/systemd/system`,
 logrotate under `/etc/logrotate.d`, and the example policy at
 `/etc/ravelin/policy.yaml` only when it does not already exist (pass
-`--profile server-edge` or `--profile server-internal` for headless server
-presets). It does not enable services. `uninstall.sh` removes only
-Ravelin-owned configuration. Every setup and install script accepts `--dry-run`.
+`--profile server-edge|server-internal|edge-web|app-node|bastion` for headless
+server presets, and `--enable` to enable boot persistence). It does not enable
+services unless `--enable` is passed. `uninstall.sh` removes only Ravelin-owned
+configuration. Every setup and install script accepts `--dry-run`.
 
 ## Quickstart
 
@@ -423,7 +424,8 @@ the configured address or a loopback alias are rejected with HTTP 400.
   "autoblock": {"running": false, "pid": 0,    "restarts": 0, "last_exit": null},
   "denylist": {"active_entries": 0, "max_entries": 10000},
   "counters": {"packets_inspected": 0, "alerts_emitted": 0, "drops": 0, "queue_overruns": 0},
-  "reload_status": {"last_status": "idle", "pending_confirmation": false, "reload_count": 0, "reload_errors": 0, "rollback_count": 0, "engine_reload_count": 0, "engine_reload_errors": 0, "engine_last_reload_ok": true}
+  "reload_status": {"last_status": "idle", "pending_confirmation": false, "reload_count": 0, "reload_errors": 0, "rollback_count": 0, "engine_reload_count": 0, "engine_reload_errors": 0, "engine_last_reload_ok": true},
+  "forwarding": {"enabled": false, "forwarded": 0, "dropped": 0, "errors": 0}
 }
 ```
 
@@ -436,10 +438,11 @@ Endpoints:
 - `GET /metrics` returns structured JSON counters (`packets_inspected`,
   `alerts_emitted`, `drops`, `queue_overruns`, `active_denylist_count`,
   `denylist_max_entries`, `kernel_table_present`, `default_deny`,
-  `child_restarts`, `reload`) or Prometheus text format with `?format=prometheus`.
+  `child_restarts`, `reload`, `forwarding`) or Prometheus text format with
+  `?format=prometheus`.
 - `POST /policy/validate` compiles and validates, without applying.
 - `POST /policy/reload` validates, applies, and reconciles children (supports
-  `?safe=true&confirm_timeout=60` or `reload.safe_apply: true`).
+  `?revert_after=60` or `?safe=true&confirm_timeout=60`, or `reload.safe_apply: true`).
 - `POST /policy/confirm` confirms a pending safe-apply reload.
 - `POST /policy/rollback` immediately restores the pre-reload ruleset.
 - `POST /rules/reload` is a compatibility alias.
@@ -447,16 +450,25 @@ Endpoints:
 
 ## Server variant safety
 
-For headless 24/7 servers (`profiles/server-edge.yaml`, `profiles/server-internal.yaml`):
+For headless 24/7 servers (`profiles/edge-web.yaml`, `profiles/app-node.yaml`,
+`profiles/bastion.yaml`, `profiles/server-edge.yaml`, `profiles/server-internal.yaml`):
 
 - `admin_allow_cidrs` and `protected_ports` prevent `inline_drop`, `autoblock`,
   honeypots, and `drop`/`block` rules from locking out SSH or management paths.
-- `reload.safe_apply` (and `apply_rules.py --safe-apply --wait`) snapshots the
-  previous ruleset and rolls back automatically if unconfirmed before timeout.
+- `snorpy preflight` / `apply_rules.py --preflight` checks for listening socket
+  collisions and conflicting firewall/NAT managers (`firewalld`, `ufw`, Docker).
+- `reload.safe_apply` and `apply_rules.py --revert-after 60` (with `--wait` or
+  detached timer) snapshot the previous ruleset and auto-revert if unconfirmed.
 - `honeypot.collision_policy: skip` checks active `/proc/net/tcp{,6}` listeners
-  and `EADDRINUSE` so decoy listeners never collide with real server services.
-- Log files (`alerts.jsonl`, `honeypot.jsonl`, `blocks.jsonl`) and in-memory
-  rate/hit maps are size- and entry-bounded under sustained scan traffic.
+  and `EADDRINUSE` so decoy listeners never collide with real server services,
+  with bounded read-only `banner_profile` decoys (`openssh`, `http`, `redis`,
+  `telnet`, `smtp`).
+- Per-subnet (`/24`/`/64`) dampening and repeat-offender cooldowns bound
+  correlator/apply churn; log files (`alerts.jsonl`, `honeypot.jsonl`,
+  `blocks.jsonl`) and in-memory maps stay bounded under sustained scan traffic.
+- Optional non-blocking `forwarding` ships alerts, blocks, and audit events to
+  `journald`, `syslog`, or an HTTP `webhook` via a bounded queue without ever
+  blocking packet inspection or nftables enforcement.
 
 ## Fail-safe behavior
 

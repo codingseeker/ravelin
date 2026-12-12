@@ -1,0 +1,91 @@
+version: 2
+profile: edge-web
+
+# Default-deny is mandatory.
+default_policy: drop
+
+# Populate with bastion/office/VPN management CIDRs.
+admin_allow_cidrs: []
+
+protected_ports:
+  tcp: [22]
+  udp: []
+
+allow:
+  inbound_tcp: [22, 80, 443]
+  inbound_udp: []
+  icmp: true
+  dhcpv6: true
+
+inline_drop: []
+
+reload:
+  safe_apply: true
+  confirm_timeout_seconds: 60
+  preserve_active_ssh: true
+
+engine:
+  enabled: true
+  queue_num: 100
+  queue_bypass: true
+  max_queue_len: 8192
+  max_alerts_bytes: 52428800
+
+honeypot:
+  enabled: true
+  role: edge
+  bind: 0.0.0.0
+  ports: [2222, 8080]
+  banner_profile: http
+  read_timeout_ms: 2000
+  max_read_bytes: 512
+  rate_limit_count: 10
+  rate_limit_window_seconds: 60
+  open_firewall: true
+  collision_policy: skip
+  max_connections: 128
+  max_log_bytes: 52428800
+
+autoblock:
+  enabled: true
+  ttl_seconds: 3600
+  max_entries: 10000
+  dry_run: false
+  allowlist: []
+  sources: [honeypot, alerts]
+  block_on_honeypot_tag: false
+  min_hits: 2
+  hit_window_seconds: 60
+  require_established: true
+  udp_min_hits: 5
+  udp_window_seconds: 60
+  max_event_log_bytes: 52428800
+  subnet_dampen_threshold: 5
+  subnet_window_seconds: 300
+  subnet_escalate: false
+  cooldown_seconds: 60
+  repeat_ttl_multiplier: 2
+  max_ttl_seconds: 86400
+
+rule_files: []
+
+rules:
+  - sid: 1001001
+    rev: 1
+    action: alert
+    msg: "HTTP decoy probe on edge-web"
+    proto: tcp
+    dport: 8080
+    threshold:
+      track: by_src
+      count: 10
+      seconds: 60
+  - sid: 1001002
+    rev: 1
+    action: block
+    msg: "Telnet scanner on edge-web"
+    proto: tcp
+    dport: 23
+    ttl_seconds: 1800
+
+watchdog_seconds: 15

@@ -54,21 +54,29 @@ type CounterSummary struct {
 	QueueOverruns    uint64 `json:"queue_overruns"`
 }
 
+type ForwardingMetrics struct {
+	Enabled   bool   `json:"enabled"`
+	Forwarded uint64 `json:"forwarded"`
+	Dropped   uint64 `json:"dropped"`
+	Errors    uint64 `json:"errors"`
+}
+
 type Health struct {
-	OK               bool           `json:"ok"`
-	Profile          string         `json:"profile,omitempty"`
-	Fingerprint      string         `json:"fingerprint,omitempty"`
-	KernelTable      string         `json:"kernel_table"`
-	DefaultDeny      bool           `json:"default_deny"`
-	EngineEnabled    bool           `json:"engine_enabled"`
-	Engine           State          `json:"engine"`
-	HoneypotEnabled  bool           `json:"honeypot_enabled"`
-	Honeypot         State          `json:"honeypot"`
-	AutoblockEnabled bool           `json:"autoblock_enabled"`
-	Autoblock        State          `json:"autoblock"`
-	Denylist         DenylistHealth `json:"denylist"`
-	Counters         CounterSummary `json:"counters"`
-	ReloadStatus     ReloadStatus   `json:"reload_status"`
+	OK               bool              `json:"ok"`
+	Profile          string            `json:"profile,omitempty"`
+	Fingerprint      string            `json:"fingerprint,omitempty"`
+	KernelTable      string            `json:"kernel_table"`
+	DefaultDeny      bool              `json:"default_deny"`
+	EngineEnabled    bool              `json:"engine_enabled"`
+	Engine           State             `json:"engine"`
+	HoneypotEnabled  bool              `json:"honeypot_enabled"`
+	Honeypot         State             `json:"honeypot"`
+	AutoblockEnabled bool              `json:"autoblock_enabled"`
+	Autoblock        State             `json:"autoblock"`
+	Denylist         DenylistHealth    `json:"denylist"`
+	Counters         CounterSummary    `json:"counters"`
+	ReloadStatus     ReloadStatus      `json:"reload_status"`
+	Forwarding       ForwardingMetrics `json:"forwarding"`
 }
 
 type ChildRestarts struct {
@@ -89,16 +97,17 @@ type ReloadMetrics struct {
 }
 
 type Metrics struct {
-	PacketsInspected    uint64        `json:"packets_inspected"`
-	AlertsEmitted       uint64        `json:"alerts_emitted"`
-	Drops               uint64        `json:"drops"`
-	QueueOverruns       uint64        `json:"queue_overruns"`
-	ActiveDenylistCount int           `json:"active_denylist_count"`
-	DenylistMaxEntries  int           `json:"denylist_max_entries"`
-	KernelTablePresent  bool          `json:"kernel_table_present"`
-	DefaultDeny         bool          `json:"default_deny"`
-	ChildRestarts       ChildRestarts `json:"child_restarts"`
-	Reload              ReloadMetrics `json:"reload"`
+	PacketsInspected    uint64            `json:"packets_inspected"`
+	AlertsEmitted       uint64            `json:"alerts_emitted"`
+	Drops               uint64            `json:"drops"`
+	QueueOverruns       uint64            `json:"queue_overruns"`
+	ActiveDenylistCount int               `json:"active_denylist_count"`
+	DenylistMaxEntries  int               `json:"denylist_max_entries"`
+	KernelTablePresent  bool              `json:"kernel_table_present"`
+	DefaultDeny         bool              `json:"default_deny"`
+	ChildRestarts       ChildRestarts     `json:"child_restarts"`
+	Reload              ReloadMetrics     `json:"reload"`
+	Forwarding          ForwardingMetrics `json:"forwarding"`
 }
 
 type ReloadResult struct {
@@ -409,6 +418,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			QueueOverruns:    metrics.QueueOverruns,
 		},
 		ReloadStatus: reloadStatus,
+		Forwarding:   metrics.Forwarding,
 	})
 }
 
@@ -456,7 +466,13 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 				"# TYPE ravelin_engine_reloads_total counter\n"+
 				"ravelin_engine_reloads_total %d\n"+
 				"# TYPE ravelin_engine_reload_errors_total counter\n"+
-				"ravelin_engine_reload_errors_total %d\n",
+				"ravelin_engine_reload_errors_total %d\n"+
+				"# TYPE ravelin_forwarded_events_total counter\n"+
+				"ravelin_forwarded_events_total %d\n"+
+				"# TYPE ravelin_forward_dropped_total counter\n"+
+				"ravelin_forward_dropped_total %d\n"+
+				"# TYPE ravelin_forward_errors_total counter\n"+
+				"ravelin_forward_errors_total %d\n",
 			metrics.PacketsInspected,
 			metrics.AlertsEmitted,
 			metrics.Drops,
@@ -474,6 +490,9 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 			boolToGauge(metrics.Reload.PendingConfirmation),
 			metrics.Reload.EngineReloads,
 			metrics.Reload.EngineReloadErrors,
+			metrics.Forwarding.Forwarded,
+			metrics.Forwarding.Dropped,
+			metrics.Forwarding.Errors,
 		)
 		return
 	}
@@ -512,12 +531,18 @@ func parseSafeQuery(r *http.Request) (*bool, int, error) {
 		safePtr = &parsed
 	}
 	confirmTimeout := 0
-	if raw := strings.TrimSpace(query.Get("confirm_timeout")); raw != "" {
-		parsed, err := strconv.Atoi(raw)
-		if err != nil || parsed <= 0 {
-			return nil, 0, fmt.Errorf("invalid confirm_timeout parameter")
+	for _, key := range []string{"confirm_timeout", "revert_after"} {
+		if raw := strings.TrimSpace(query.Get(key)); raw != "" {
+			parsed, err := strconv.Atoi(raw)
+			if err != nil || parsed <= 0 {
+				return nil, 0, fmt.Errorf("invalid %s parameter", key)
+			}
+			confirmTimeout = parsed
+			if safePtr == nil {
+				enabled := true
+				safePtr = &enabled
+			}
 		}
-		confirmTimeout = parsed
 	}
 	return safePtr, confirmTimeout, nil
 }

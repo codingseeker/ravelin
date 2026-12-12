@@ -36,6 +36,7 @@ PACKAGES=(
     libnfnetlink
     libmnl
     nftables
+    logrotate
     python
     python-pyyaml
     jq

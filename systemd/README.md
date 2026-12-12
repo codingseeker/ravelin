@@ -135,18 +135,22 @@ the sandbox; it does not create missing paths.
 
 Both units use:
 
+- `StartLimitIntervalSec=60`, `StartLimitBurst=5`
 - `NoNewPrivileges=yes`
 - `ProtectSystem=strict`
 - `ProtectHome=yes`
-- `PrivateTmp=yes`
+- `PrivateTmp=yes`, `PrivateDevices=yes`, `RestrictNamespaces=yes`
 - `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectKernelLogs=yes`
 - `ProtectControlGroups=yes`, `ProtectHostname=yes`, `ProtectClock=yes`
 - `RestrictRealtime=yes`, `RestrictSUIDSGID=yes`, `LockPersonality=yes`
-- `SystemCallArchitectures=native`
+- `SystemCallArchitectures=native`, `SystemCallFilter=@system-service`
+- `MemoryAccounting=yes`, `MemoryMax=`, `TasksMax=`, `LimitNOFILE=`, `UMask=0027`
 - `ReadWritePaths` limited to the runtime and/or log directories
 
-`ravelin.service` runs as `User=root` because it supervises the C engine and
-the nftables workflow. `CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW` and
+`ravelin.service` sets `Restart=always` and `WatchdogSec=60` (paired with
+`sd_notify` `READY=1`/`WATCHDOG=1` in `ravelin-daemon`). It runs as `User=root`
+because it supervises the C engine and the nftables workflow.
+`CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW` and
 `AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW` restrict capabilities to what
 `nft` and `libnetfilter_queue` require, and `RestrictAddressFamilies` allows
 only `AF_INET`, `AF_INET6`, `AF_UNIX`, and `AF_NETLINK`. It also opens
@@ -154,8 +158,8 @@ only `AF_INET`, `AF_INET6`, `AF_UNIX`, and `AF_NETLINK`. It also opens
 
 The standalone honeypot uses `DynamicUser=yes` and binds only unprivileged
 ports, so it needs no capabilities. It sets `CapabilityBoundingSet=` to the
-empty set, does not set `AmbientCapabilities=`, and restricts address families
-to `AF_INET`, `AF_INET6`, and `AF_UNIX`.
+empty set, does not set `AmbientCapabilities=`, sets `--collision-policy skip`,
+and restricts address families to `AF_INET`, `AF_INET6`, and `AF_UNIX`.
 
 ## Verify
 
@@ -170,13 +174,16 @@ are installed, both commands exit 0 with no output.
 
 ## nftables
 
-`ravelin.service` is ordered after `nftables.service`. Install nftables from
-the distribution if it is not already present:
+`ravelin.service` is ordered after `nftables.service` and runs `apply_rules.py`
+in `ExecStartPre` so `table inet ravelin` is enforced on every boot. Install
+`nftables` and `logrotate` and enable boot persistence across `dnf` (Fedora/RHEL)
+or `apt` (Debian/Ubuntu):
 
 ```sh
-sudo dnf install nftables
-sudo apt install nftables
-sudo pacman -S nftables
+sudo dnf install nftables logrotate   # Fedora / RHEL
+sudo apt install nftables logrotate   # Debian / Ubuntu
+sudo pacman -S nftables logrotate     # Arch
+sudo systemctl enable --now nftables ravelin
 ```
 
 The `inspect` input chain at priority `-10` carries the bypass queue. The

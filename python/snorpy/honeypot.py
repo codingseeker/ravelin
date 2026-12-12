@@ -10,6 +10,29 @@ from collections import defaultdict, deque
 from datetime import datetime, timezone
 
 from .listeners import active_tcp_listeners, find_port_collisions
+from .schema import BANNER_PROFILES, MAX_BANNER_BYTES
+
+
+def resolve_banner(banner=None, banner_profile=None):
+    """Return a bounded, static, read-only decoy banner in bytes."""
+    if banner is None and banner_profile:
+        text = BANNER_PROFILES.get(banner_profile, BANNER_PROFILES["openssh"])
+    elif banner is not None:
+        text = banner
+    else:
+        text = BANNER_PROFILES["openssh"]
+    if isinstance(text, bytes):
+        raw = text
+    else:
+        raw = str(text).encode("utf-8", errors="replace")
+    raw = raw.replace(b"\x00", b"")
+    if len(raw) > MAX_BANNER_BYTES:
+        raw = raw[:MAX_BANNER_BYTES]
+    if not raw.endswith(b"\n"):
+        if len(raw) + 2 > MAX_BANNER_BYTES:
+            raw = raw[:MAX_BANNER_BYTES - 2]
+        raw += b"\r\n"
+    return raw
 
 
 def rfc3339_now():
@@ -52,11 +75,12 @@ class Honeypot:
                  max_read, rate_limit, rate_window,
                  role="generic", collision_policy="fail",
                  max_connections=128, max_log_bytes=50 * 1024 * 1024,
-                 listener_probe=None):
+                 listener_probe=None, banner_profile=""):
         self.bind = bind
         self.ports = list(ports)
         self.log_path = log_path
-        self.banner = banner
+        self.banner_profile = banner_profile or ""
+        self.banner = resolve_banner(banner, self.banner_profile)
         self.read_timeout = read_timeout
         self.max_read = max_read
         self.rate_limit = rate_limit
@@ -238,6 +262,7 @@ class Honeypot:
         sys.stderr.write(json.dumps({
             "event": "honeypot_start",
             "role": self.role,
+            "banner_profile": self.banner_profile or "custom",
             "bind": self.bind,
             "ports": self.bound_ports,
             "skipped_ports": self.skipped_ports,

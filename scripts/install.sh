@@ -2,12 +2,17 @@
 set -euo pipefail
 
 DRY_RUN=0
+ENABLE_BOOT=0
 PROFILE="standard"
 
 while (( $# > 0 )); do
     case "$1" in
         --dry-run)
             DRY_RUN=1
+            shift
+            ;;
+        --enable)
+            ENABLE_BOOT=1
             shift
             ;;
         --profile)
@@ -23,7 +28,7 @@ while (( $# > 0 )); do
             shift
             ;;
         -h|--help)
-            printf 'usage: %s [--dry-run] [--profile standard|server-edge|server-internal]\n' "$0"
+            printf 'usage: %s [--dry-run] [--enable] [--profile standard|server-edge|server-internal|edge-web|app-node|bastion]\n' "$0"
             exit 0
             ;;
         *)
@@ -34,10 +39,10 @@ while (( $# > 0 )); do
 done
 
 case "$PROFILE" in
-    standard|server-edge|server-internal)
+    standard|server-edge|server-internal|edge-web|app-node|bastion)
         ;;
     *)
-        printf 'error: unknown profile: %s (expected standard, server-edge, or server-internal)\n' "$PROFILE" >&2
+        printf 'error: unknown profile: %s (expected standard, server-edge, server-internal, edge-web, app-node, or bastion)\n' "$PROFILE" >&2
         exit 2
         ;;
 esac
@@ -123,7 +128,12 @@ run install -m 0644 "$ROOT/systemd/ravelin-honeypot.service" /etc/systemd/system
 run install -m 0644 "$ROOT/systemd/ravelin.logrotate" /etc/logrotate.d/ravelin
 run systemctl daemon-reload
 
+if (( ENABLE_BOOT )); then
+    run systemctl enable nftables.service 2>/dev/null || true
+    run systemctl enable --now ravelin.service
+fi
+
 printf '\nNext steps:\n'
-printf '  sudo systemctl enable --now ravelin\n'
+printf '  sudo systemctl enable --now nftables ravelin\n'
 printf '  sudo systemctl enable --now ravelin-honeypot\n'
 printf '  enable ravelin-honeypot only if the supervisor-managed honeypot is disabled\n'

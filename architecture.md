@@ -55,9 +55,10 @@ The Python control plane is split into focused modules:
 | `nft.py` | Two-chain ruleset builder, named denylist sets, panic ruleset, JSON canonicalization, incremental set sync and atomic batch apply. |
 | `sync.py` | File locking, target construction, kernel diffing, non-mutating `diff` preview, idempotent apply, atomic output writes, panic fallback. |
 | `denylist.py` | Versioned denylist document, `max_entries` cap with deterministic eviction, legacy migration, atomic writes. |
-| `correlate.py` | Tails honeypot and alert logs, enforces `min_hits`/`require_established`/UDP thresholds, owns TTL blocks, triggers in-process applies. |
-| `honeypot.py` | Standard-library asyncio decoy listener. |
-| `cli.py` | `apply`, `validate`, `diff`, `honeypot`, and `correlate` subcommands. |
+| `correlate.py` | Tails honeypot and alert logs, enforces `min_hits`/`require_established`/UDP thresholds, `/24`/`/64` dampening, repeat-offender cooldowns, owns TTL blocks, triggers in-process applies. |
+| `honeypot.py` | Standard-library asyncio decoy listener with active-listener collision guard and bounded read-only banner profiles. |
+| `preflight.py` | Checks listening socket collisions and conflicting firewall/NAT managers (`firewalld`, `ufw`, Docker). |
+| `cli.py` | `apply` (`--revert-after`), `validate`, `diff`, `preflight`, `confirm`, `rollback`, `honeypot`, and `correlate` subcommands. |
 
 Thin wrappers keep operator ergonomics stable:
 

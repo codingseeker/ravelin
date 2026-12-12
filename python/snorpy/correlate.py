@@ -58,6 +58,12 @@ class CorrelatorConfig:
     udp_window_seconds: int = 60
     admin_allow_cidrs: tuple = ()
     max_event_log_bytes: int = 50 * 1024 * 1024
+    subnet_dampen_threshold: int = 0
+    subnet_window_seconds: int = 300
+    subnet_escalate: bool = False
+    cooldown_seconds: int = 0
+    repeat_ttl_multiplier: int = 2
+    max_ttl_seconds: int = 86400
 
 
 class Correlator:
@@ -69,6 +75,10 @@ class Correlator:
         self.config = config
         self.entries = {}
         self.hit_windows = {}
+        self.last_seen = {}
+        self.offender_history = {}
+        self.subnet_windows = {}
+        self.subnet_dampen_logged = {}
         self.stop = False
         self.dirty = False
         self.last_apply = -config.apply_interval
@@ -123,14 +133,109 @@ class Correlator:
 
     def _skipped(self, text):
         try:
-            address = ipaddress.ip_address(text)
+            target = ipaddress.ip_network(text, strict=False)
         except ValueError:
             return True
-        if any(address in network for network in SKIP_NETWORKS):
+        for group in (SKIP_NETWORKS, self.admin_allow_cidrs, self.allowlist):
+            for network in group:
+                if target.version == network.version and target.overlaps(network):
+                    return True
+        return False
+
+    @staticmethod
+    def _subnet_key(address_str):
+        addr = ipaddress.ip_address(address_str)
+        prefix = 24 if addr.version == 4 else 64
+        return str(ipaddress.ip_network(f"{addr}/{prefix}", strict=False))
+
+    def _record_offender_eviction(self, target, entry, now):
+        cap = max(4096, self.config.max_entries * 4)
+        if len(self.offender_history) >= cap and target not in self.offender_history:
+            overflow = len(self.offender_history) - cap + 1
+            oldest = sorted(
+                self.offender_history,
+                key=lambda k: self.offender_history[k][1],
+            )[:overflow]
+            for key in oldest:
+                del self.offender_history[key]
+        self.offender_history[target] = (entry.strikes, now)
+
+    def _scaled_ttl(self, address, base_ttl, now):
+        hist = self.offender_history.get(address)
+        if hist is None:
+            return base_ttl, 1
+        prev_strikes, last_evict = hist
+        if now - last_evict > self.config.max_ttl_seconds:
+            return base_ttl, 1
+        strikes = prev_strikes + 1
+        mult = max(1, self.config.repeat_ttl_multiplier)
+        scaled = base_ttl * (mult ** min(strikes - 1, 10))
+        return min(scaled, self.config.max_ttl_seconds), strikes
+
+    def _handle_subnet_dampen(self, address, ttl, sid, now):
+        threshold = self.config.subnet_dampen_threshold
+        if threshold <= 0:
+            return False
+        subnet = self._subnet_key(address)
+        if subnet in self.entries:
             return True
-        if any(address in network for network in self.admin_allow_cidrs):
+        window = self.config.subnet_window_seconds
+        cap = max(1024, self.config.max_entries)
+        if len(self.subnet_windows) >= cap and subnet not in self.subnet_windows:
+            stale = [
+                k for k, items in self.subnet_windows.items()
+                if not items or now - max(items.values()) >= window
+            ]
+            for k in stale:
+                del self.subnet_windows[k]
+            if len(self.subnet_windows) >= cap:
+                oldest = min(
+                    self.subnet_windows,
+                    key=lambda k: max(self.subnet_windows[k].values()) if self.subnet_windows[k] else 0.0,
+                )
+                del self.subnet_windows[oldest]
+        bucket = self.subnet_windows.setdefault(subnet, {})
+        expired_ips = [ip for ip, ts in bucket.items() if now - ts >= window]
+        for ip in expired_ips:
+            del bucket[ip]
+        bucket[address] = now
+        if len(bucket) < threshold:
+            return False
+
+        if self.config.subnet_escalate and not self._skipped(subnet):
+            subnet_net = ipaddress.ip_network(subnet, strict=False)
+            for existing in list(self.entries):
+                try:
+                    existing_net = ipaddress.ip_network(existing, strict=False)
+                except ValueError:
+                    continue
+                if existing_net.version == subnet_net.version and existing_net.subnet_of(subnet_net):
+                    del self.entries[existing]
+            expiry = now + min(ttl, self.config.max_ttl_seconds)
+            self.entries[subnet] = BlockEntry(
+                subnet, expiry, "subnet-dampen",
+                sid if isinstance(sid, int) else None,
+            )
+            self.last_seen[subnet] = now
+            self._write_event({
+                "event": "subnet_escalate",
+                "subnet": subnet,
+                "expires": int(expiry),
+                "hits": len(bucket),
+            })
+            self._evict_max(now)
+            self.dirty = True
             return True
-        return any(address in network for network in self.allowlist)
+
+        last_logged = self.subnet_dampen_logged.get(subnet, -window)
+        if now - last_logged >= window:
+            self.subnet_dampen_logged[subnet] = now
+            self._write_event({
+                "event": "subnet_dampened",
+                "subnet": subnet,
+                "hits": len(bucket),
+            })
+        return True
 
     def add(self, text, reason, sid=None, ttl=None, now=None):
         if now is None:
@@ -141,16 +246,43 @@ class Correlator:
             return False
         if self._skipped(address):
             return False
-        expiry = now + (ttl if ttl is not None else self.config.ttl)
-        if address not in self.entries:
-            self._write_event({
-                "event": "block",
-                "ip": address,
-                "expires": int(expiry),
-                "reason": reason,
-            })
+
+        if address in self.entries:
+            if self.config.cooldown_seconds > 0:
+                prev_seen = self.last_seen.get(address, -self.config.cooldown_seconds)
+                if now - prev_seen < self.config.cooldown_seconds:
+                    return False
+            existing = self.entries[address]
+            base_ttl = ttl if ttl is not None else self.config.ttl
+            expiry = now + base_ttl
+            self.entries[address] = BlockEntry(
+                address, expiry, reason,
+                sid if isinstance(sid, int) else existing.sid,
+                existing.strikes,
+            )
+            self.last_seen[address] = now
+            self.dirty = True
+            return True
+
+        base_ttl = ttl if ttl is not None else self.config.ttl
+        effective_ttl, strikes = self._scaled_ttl(address, base_ttl, now)
+
+        if self._handle_subnet_dampen(address, effective_ttl, sid, now):
+            return False
+
+        expiry = now + effective_ttl
+        event_payload = {
+            "event": "block",
+            "ip": address,
+            "expires": int(expiry),
+            "reason": reason,
+        }
+        if strikes > 1:
+            event_payload["strikes"] = strikes
+        self._write_event(event_payload)
         self.entries[address] = BlockEntry(
-            address, expiry, reason, sid if isinstance(sid, int) else None)
+            address, expiry, reason, sid if isinstance(sid, int) else None, strikes)
+        self.last_seen[address] = now
         self._evict_max(now)
         self.dirty = True
         return True
@@ -160,7 +292,9 @@ class Correlator:
             oldest = min(
                 self.entries,
                 key=lambda key: (self.entries[key].expires, key))
-            del self.entries[oldest]
+            entry = self.entries.pop(oldest)
+            self.last_seen.pop(oldest, None)
+            self._record_offender_eviction(oldest, entry, now)
             self._write_event({
                 "event": "unblock",
                 "ip": oldest,
@@ -176,7 +310,9 @@ class Correlator:
             if entry.expires <= now
         ]
         for text in expired:
-            del self.entries[text]
+            entry = self.entries.pop(text)
+            self.last_seen.pop(text, None)
+            self._record_offender_eviction(text, entry, now)
             self._write_event({
                 "event": "unblock",
                 "ip": text,
