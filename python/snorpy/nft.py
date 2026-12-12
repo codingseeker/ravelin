@@ -215,6 +215,27 @@ def build_ruleset(policy, denylist=None):
             {"accept": None},
         ]))
 
+    network = policy.network_awareness
+    if network.enabled:
+        # Discovery is accepted only to its link-local multicast group; the
+        # table's input policy remains drop for all other unsolicited traffic.
+        groups = []
+        if network.allow_mdns:
+            groups.append((5353, "224.0.0.251", "ff02::fb"))
+        if network.allow_llmnr:
+            groups.append((5355, "224.0.0.252", "ff02::1:3"))
+        for port, group4, group6 in groups:
+            commands.append(_add_rule("input", [
+                _match(_payload("ip", "daddr"), group4),
+                _match(_payload("udp", "dport"), port),
+                {"accept": None},
+            ]))
+            commands.append(_add_rule("input", [
+                _match(_payload("ip6", "daddr"), group6),
+                _match(_payload("udp", "dport"), port),
+                {"accept": None},
+            ]))
+
     tcp_ports = honeypot_allow_ports(policy)
     if tcp_ports:
         commands.append(_port_accept("tcp", tcp_ports))

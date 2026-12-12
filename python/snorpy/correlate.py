@@ -1,4 +1,5 @@
 import ipaddress
+import fnmatch
 import json
 import os
 import signal
@@ -56,6 +57,10 @@ class CorrelatorConfig:
     require_established: bool = True
     udp_min_hits: int = 3
     udp_window_seconds: int = 60
+    vpn_endpoints: tuple = ()
+    roaming_seconds: int = 30
+    vpn_interfaces: tuple = ()
+    trusted_interfaces: tuple = ()
 
 
 class Correlator:
@@ -73,6 +78,7 @@ class Correlator:
         self.offsets = {}
         self.allowlist = tuple(
             ipaddress.ip_network(item) for item in config.allowlist)
+        self.vpn_endpoints = tuple(ipaddress.ip_network(item) for item in config.vpn_endpoints)
         self._load_existing()
 
     def _load_existing(self):
@@ -107,7 +113,38 @@ class Correlator:
             return True
         if any(address in network for network in SKIP_NETWORKS):
             return True
+        if any(address in network for network in self.vpn_endpoints):
+            return True
         return any(address in network for network in self.allowlist)
+
+    def _network_event(self, payload, source):
+        # Ignore link discovery and lease/control traffic as autoblock evidence.
+        if payload.get("network_transition") or payload.get("discovery"):
+            return True
+        try:
+            dst = ipaddress.ip_address(payload.get("dst", ""))
+        except ValueError:
+            dst = None
+        if dst and (dst.is_link_local or dst.is_multicast):
+            return True
+        proto = str(payload.get("proto", "")).lower()
+        try:
+            port = int(payload.get("dport", 0))
+        except (TypeError, ValueError):
+            port = 0
+        if proto == "udp" and port in (53, 67, 68, 123, 5353, 5355, 546, 547):
+            return True
+        if self.config.roaming_seconds and payload.get("interface_transition"):
+            try:
+                age = float(payload.get("transition_age_seconds", 0))
+            except (TypeError, ValueError):
+                age = 0
+            iface = str(payload.get("iifname", payload.get("interface", "")))
+            known_interface = any(fnmatch.fnmatchcase(iface, pattern)
+                                  for pattern in self.config.vpn_interfaces + self.config.trusted_interfaces)
+            if known_interface and 0 <= age <= self.config.roaming_seconds:
+                return True
+        return False
 
     def add(self, text, reason, sid=None, ttl=None, now=None):
         if now is None:
@@ -249,6 +286,8 @@ class Correlator:
         except ValueError:
             return
         if not isinstance(payload, dict):
+            return
+        if self._network_event(payload, source):
             return
         if source == "honeypot":
             if "honeypot" not in self.config.sources:

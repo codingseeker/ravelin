@@ -9,6 +9,19 @@ allow:
   icmp: true
   dhcpv6: true
 
+# Optional workstation discovery and roaming protections. Discovery rules are
+# restricted to the link-local multicast destinations and remain default-deny
+# for other unsolicited traffic.
+network_awareness:
+  enabled: false
+  allow_mdns: false
+  allow_llmnr: false
+  vpn_interfaces: [wg*, tun*, tailscale*, nordlynx*]
+  trusted_interfaces: []
+  roaming_seconds: 30
+  captive_portal_max_seconds: 600
+  vpn_endpoints: []
+
 # Addresses listed here are dropped before established, loopback, and allow
 # rules, so a block also cuts flows that are already open.
 inline_drop: []

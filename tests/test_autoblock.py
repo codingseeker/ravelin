@@ -81,6 +81,23 @@ class CorrelatorTests(unittest.TestCase):
         self.assertFalse(worker.add("198.51.100.9", "honeypot", now=1000.0))
         self.assertEqual(worker.entries, {})
 
+    def test_vpn_endpoint_and_roaming_discovery_events_are_exempt(self):
+        worker = self.worker(vpn_endpoints=("198.51.100.8/32",), roaming_seconds=30,
+                             vpn_interfaces=("wg*",), trusted_interfaces=("wlan*",))
+        self.assertFalse(worker.add("198.51.100.8", "alert", now=1))
+        worker.process_line(json.dumps({"block": True, "src": "203.0.113.9",
+                                        "proto": "tcp", "interface_transition": True,
+                                        "iifname": "wlan0",
+                                        "transition_age_seconds": 5}), "alerts", now=1)
+        worker.process_line(json.dumps({"block": True, "src": "203.0.113.11",
+                                        "proto": "tcp", "interface_transition": True,
+                                        "iifname": "wg0", "transition_age_seconds": 5}),
+                            "alerts", now=1)
+        worker.process_line(json.dumps({"block": True, "src": "203.0.113.10",
+                                        "proto": "udp", "dport": 5353,
+                                        "dst": "224.0.0.251"}), "alerts", now=1)
+        self.assertEqual(worker.entries, {})
+
     def test_duplicate_hit_refreshes_ttl_without_second_block_event(self):
         worker = self.worker()
         worker.add("203.0.113.9", "alert", now=1000.0)

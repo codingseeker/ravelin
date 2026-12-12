@@ -159,6 +159,16 @@ allow:
   icmp: true
   dhcpv6: true
 
+network_awareness:
+  enabled: false
+  allow_mdns: false
+  allow_llmnr: false
+  vpn_interfaces: ["wg*", "tun*", "tailscale*", "nordlynx*"]
+  trusted_interfaces: []
+  roaming_seconds: 30
+  captive_portal_max_seconds: 600
+  vpn_endpoints: []
+
 inline_drop: []
 
 engine:
@@ -205,6 +215,14 @@ watchdog_seconds: 30
 | `allow.inbound_udp` | list of ints | `[]` | Accepted UDP destination ports. |
 | `allow.icmp` | bool | `true` | Accept ICMP and ICMPv6. |
 | `allow.dhcpv6` | bool | `true` | Accept DHCPv6 client/server ports 546/547. |
+| `network_awareness.enabled` | bool | `false` | Enable workstation discovery and roaming protections. |
+| `network_awareness.allow_mdns` | bool | `false` | Accept UDP/5353 only to `224.0.0.251` and `ff02::fb`. |
+| `network_awareness.allow_llmnr` | bool | `false` | Accept UDP/5355 only to link-local LLMNR multicast groups. |
+| `network_awareness.vpn_interfaces` | list | `[]` | VPN interface patterns for workstation context. |
+| `network_awareness.trusted_interfaces` | list | `[]` | Trusted local interface patterns. |
+| `network_awareness.roaming_seconds` | integer | `30` | Suppress transition-tagged correlator events during roaming. |
+| `network_awareness.captive_portal_max_seconds` | integer | `600` | Maximum configured portal window. |
+| `network_awareness.vpn_endpoints` | list of CIDRs | `[]` | VPN endpoint addresses excluded from autoblocking. |
 | `inline_drop` | list of CIDRs | `[]` | Source addresses dropped before established and allow rules. |
 | `engine.enabled` | bool | `false` | Add the NFQUEUE rule to `inspect`. |
 | `engine.queue_num` | int | `100` | NFQUEUE number shared with the engine. |
@@ -513,3 +531,16 @@ bash -n scripts/*.sh
 ## License
 
 MIT. See [LICENSE](LICENSE). Copyright (c) Ravelin contributors.
+
+### Workstation network mode
+
+Discovery rules are opt-in and accept only the corresponding link-local
+multicast destinations. The `input` and `forward` chains keep their default
+`drop` policies, and NFQUEUE stays in the inspection chain with
+`queue_bypass: true`.
+
+`ravelin net-mode captive --seconds 180` writes a temporary mode marker that
+expires after the requested bounded interval; `ravelin net-mode normal` clears
+it. The marker is operational state only: it does not alter nftables rules or
+open portal ports. Configure the active policy's inbound HTTP/HTTPS and DHCP
+rules as needed before joining an untrusted Wi-Fi network.

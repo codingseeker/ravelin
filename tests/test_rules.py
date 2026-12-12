@@ -8,6 +8,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
 
 from snorpy import nft
+from snorpy.cli import main_net_mode
 from snorpy.errors import ValidationError
 from snorpy.rules import (
     compile_rules,
@@ -145,6 +146,13 @@ class SchemaTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             policy(autoblock={"enabled": True, "udp_window_seconds": 0})
 
+    def test_network_awareness_presets_validate(self):
+        parsed = policy(network_awareness={"enabled": True, "allow_mdns": True,
+                                           "vpn_interfaces": ["wg*", "tun*"]})
+        self.assertEqual(parsed.network_awareness.vpn_interfaces, ("tun*", "wg*"))
+        with self.assertRaises(ValidationError):
+            policy(network_awareness={"enabled": True, "mystery": True})
+
 
 class RulesetTests(unittest.TestCase):
     def test_two_input_chains_and_default_deny(self):
@@ -183,6 +191,15 @@ class RulesetTests(unittest.TestCase):
         self.assertTrue(any(
             matches(expr, "ip", "protocol", 1)
             and has_verdict(expr, "accept") for expr in exprs))
+
+    def test_mdns_is_limited_to_link_local_multicast(self):
+        ruleset = nft.build_ruleset(policy(network_awareness={
+            "enabled": True, "allow_mdns": True}))
+        exprs = rule_exprs(ruleset)
+        for family, group in (("ip", "224.0.0.251"), ("ip6", "ff02::fb")):
+            self.assertTrue(any(matches(expr, family, "daddr", group)
+                                    and matches(expr, "udp", "dport", 5353)
+                                    and has_verdict(expr, "accept") for expr in exprs))
         self.assertTrue(any(
             matches(expr, "ip6", "nexthdr", 58)
             and has_verdict(expr, "accept") for expr in exprs))
@@ -214,6 +231,20 @@ class RulesetTests(unittest.TestCase):
         text = json.dumps(ruleset)
         self.assertIn('"policy": "drop"', text)
         self.assertNotIn('"queue"', text)
+
+    def test_captive_mode_marker_has_bounded_expiry_and_normal_clears(self):
+        import time
+        with tempfile.TemporaryDirectory() as directory:
+            state = pathlib.Path(directory) / "net-mode.json"
+            before = int(time.time())
+            self.assertEqual(main_net_mode(["captive", "--seconds", "30",
+                                            "--state", str(state)]), 0)
+            payload = json.loads(state.read_text(encoding="utf-8"))
+            self.assertEqual(payload["mode"], "captive")
+            self.assertGreaterEqual(payload["expires"], before + 30)
+            self.assertLessEqual(payload["expires"], int(time.time()) + 30)
+            self.assertEqual(main_net_mode(["normal", "--state", str(state)]), 0)
+            self.assertFalse(state.exists())
 
     def test_target_state_canonicalizes_kernel_prefixes(self):
         ruleset = {"nftables": [{"add": {"rule": {

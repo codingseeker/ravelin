@@ -346,6 +346,10 @@ def main_correlate(argv=None):
         require_established=require_established,
         udp_min_hits=udp_min_hits,
         udp_window_seconds=udp_window,
+        vpn_endpoints=policy.network_awareness.vpn_endpoints,
+        roaming_seconds=policy.network_awareness.roaming_seconds,
+        vpn_interfaces=policy.network_awareness.vpn_interfaces,
+        trusted_interfaces=policy.network_awareness.trusted_interfaces,
     )
     return Correlator(config).run()
 
@@ -354,7 +358,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="snorpy control plane")
     parser.add_argument(
         "command",
-        choices=("apply", "validate", "diff", "honeypot", "correlate"),
+        choices=("apply", "validate", "diff", "honeypot", "correlate", "net-mode"),
     )
     args, rest = parser.parse_known_args(argv)
     if args.command == "apply":
@@ -365,7 +369,43 @@ def main(argv=None):
         return main_diff(rest)
     if args.command == "honeypot":
         return main_honeypot(rest)
+    if args.command == "net-mode":
+        return main_net_mode(rest)
     return main_correlate(rest)
+
+
+def main_net_mode(argv=None):
+    """Manage a bounded captive-portal marker consumed by operators."""
+    import json
+    import os
+    import tempfile
+    import time
+    parser = argparse.ArgumentParser(description="set workstation network mode")
+    parser.add_argument("mode", choices=("normal", "captive"))
+    parser.add_argument("--seconds", type=int, default=180)
+    parser.add_argument("--state", default="/run/ravelin/net-mode.json")
+    args = parser.parse_args(argv)
+    if args.mode == "captive" and not 1 <= args.seconds <= 3600:
+        sys.stderr.write("net-mode: seconds must be between 1 and 3600\n")
+        return 2
+    try:
+        if args.mode == "normal":
+            try:
+                os.unlink(args.state)
+            except FileNotFoundError:
+                pass
+        else:
+            parent = os.path.dirname(args.state)
+            os.makedirs(parent, mode=0o755, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".net-mode-", dir=parent)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({"mode": "captive", "expires": int(time.time()) + args.seconds}, handle)
+                handle.write("\n")
+            os.replace(tmp, args.state)
+    except OSError as exc:
+        sys.stderr.write(f"net-mode: {exc}\n")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

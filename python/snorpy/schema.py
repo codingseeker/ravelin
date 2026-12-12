@@ -19,7 +19,7 @@ POLICY_VERSION = 2
 POLICY_KEYS = {
     "version", "default_policy", "allow", "engine", "honeypot",
     "autoblock", "paths", "inline_drop", "rules", "rule_files",
-    "watchdog_seconds",
+    "watchdog_seconds", "network_awareness",
 }
 ALLOW_KEYS = {"inbound_tcp", "inbound_udp", "icmp", "dhcpv6"}
 ENGINE_KEYS = {"enabled", "queue_num", "queue_bypass", "max_queue_len"}
@@ -42,6 +42,9 @@ V1_KEYS = {
     "allow_icmp", "inline_drop", "nfqueue", "honeypot", "autoblock",
 }
 AUTOBLOCK_SOURCES = ("honeypot", "alerts")
+NETWORK_KEYS = {"enabled", "allow_mdns", "allow_llmnr", "vpn_interfaces",
+                "trusted_interfaces", "roaming_seconds", "captive_portal_max_seconds",
+                "vpn_endpoints"}
 
 DEFAULT_PATHS = {
     "runtime_dir": "/run/ravelin",
@@ -123,6 +126,18 @@ class AutoblockConfig:
     udp_window_seconds: int = 60
 
 
+@dataclass(frozen=True)
+class NetworkAwarenessConfig:
+    enabled: bool = False
+    allow_mdns: bool = False
+    allow_llmnr: bool = False
+    vpn_interfaces: tuple = ()
+    trusted_interfaces: tuple = ()
+    roaming_seconds: int = 30
+    captive_portal_max_seconds: int = 600
+    vpn_endpoints: tuple = ()
+
+
 @dataclass
 class Policy:
     default_policy: str
@@ -134,6 +149,7 @@ class Policy:
     engine: EngineConfig
     honeypot: HoneypotConfig
     autoblock: AutoblockConfig
+    network_awareness: NetworkAwarenessConfig
     paths: Paths
     rules: List[Rule]
     source: str
@@ -181,6 +197,7 @@ class Policy:
                 "denylist_path": self.paths.denylist,
                 "event_log_path": self.paths.blocks,
             },
+            "network_awareness": asdict(self.network_awareness),
             "watchdog_seconds": self.watchdog_seconds,
             "rule_count": rule_count,
             "fingerprint": fingerprint,
@@ -200,6 +217,7 @@ class Policy:
             "engine": asdict(self.engine),
             "honeypot": asdict(self.honeypot),
             "autoblock": asdict(self.autoblock),
+            "network_awareness": asdict(self.network_awareness),
             "watchdog_seconds": self.watchdog_seconds,
             "rules": compiled_rules,
             "denylist": sorted(denylist),
@@ -423,6 +441,33 @@ def _validate_autoblock(doc):
     )
 
 
+def _validate_network_awareness(doc):
+    if doc is None:
+        doc = {}
+    require_mapping(doc, "network_awareness")
+    reject_unknown(doc, NETWORK_KEYS, "network_awareness")
+    def names(key):
+        values = require_list(doc.get(key, []), f"network_awareness.{key}")
+        result = []
+        for i, value in enumerate(values):
+            value = require_str(value, f"network_awareness.{key}[{i}]")
+            if not value or len(value) > 15 or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.*-" for c in value):
+                raise ValidationError(f"invalid interface pattern: {value}")
+            if value not in result:
+                result.append(value)
+        return tuple(sorted(result))
+    return NetworkAwarenessConfig(
+        enabled=require_bool(doc.get("enabled", False), "network_awareness.enabled"),
+        allow_mdns=require_bool(doc.get("allow_mdns", False), "network_awareness.allow_mdns"),
+        allow_llmnr=require_bool(doc.get("allow_llmnr", False), "network_awareness.allow_llmnr"),
+        vpn_interfaces=names("vpn_interfaces"),
+        trusted_interfaces=names("trusted_interfaces"),
+        roaming_seconds=require_int(doc.get("roaming_seconds", 30), "network_awareness.roaming_seconds", 0, MAX_DAYS),
+        captive_portal_max_seconds=require_int(doc.get("captive_portal_max_seconds", 600), "network_awareness.captive_portal_max_seconds", 1, 3600),
+        vpn_endpoints=tuple(normalize_networks(doc.get("vpn_endpoints", []), "network_awareness.vpn_endpoints")),
+    )
+
+
 def validate_policy_doc(doc, source="<policy>", pcre2_enabled=None):
     require_mapping(doc, "policy")
     version = doc.get("version")
@@ -441,6 +486,7 @@ def validate_policy_doc(doc, source="<policy>", pcre2_enabled=None):
     engine = _validate_engine(doc.get("engine"))
     honeypot = _validate_honeypot(doc.get("honeypot"))
     autoblock = _validate_autoblock(doc.get("autoblock"))
+    network_awareness = _validate_network_awareness(doc.get("network_awareness"))
     paths = _validate_paths(doc.get("paths"))
     inline_drop = normalize_networks(
         doc.get("inline_drop", []), "inline_drop")
@@ -460,6 +506,7 @@ def validate_policy_doc(doc, source="<policy>", pcre2_enabled=None):
         engine=engine,
         honeypot=honeypot,
         autoblock=autoblock,
+        network_awareness=network_awareness,
         paths=paths,
         rules=rules,
         source=source,
