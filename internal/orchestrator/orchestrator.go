@@ -1,36 +1,28 @@
 package orchestrator
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/codingseeker/ravelin/internal/api"
+	"github.com/codingseeker/ravelin/internal/firewall"
+	"github.com/codingseeker/ravelin/internal/runtimeconfig"
 	"github.com/fsnotify/fsnotify"
 )
 
 const (
-	runtimeDir             = "/run/ravelin"
-	rulesFile              = "rules.json"
-	autoblockFile          = "denylist.json"
-	autoblockApplyInterval = 10 * time.Second
+	applyTimeout    = 60 * time.Second
+	watchdogTimeout = 45 * time.Second
 )
-
-type policyConfig struct {
-	HoneypotEnabled  bool
-	HoneypotPorts    []int
-	HoneypotLog      string
-	AutoblockEnabled bool
-	AutoblockTTL     int
-	AutoblockMax     int
-	AutoblockDryRun  bool
-}
 
 type Managed struct {
 	mu        sync.Mutex
@@ -48,105 +40,25 @@ type Managed struct {
 
 type Manager struct {
 	config      string
+	runtimePath string
 	enginePath  string
 	pythonPath  string
-	policy      policyConfig
-	engine      *Managed
-	honeypot    *Managed
-	autoblock   *Managed
-	watcher     *fsnotify.Watcher
-	stopCh      chan struct{}
-	stopOnce    sync.Once
-	autoblockCh chan struct{}
-}
+	pythonBin   string
+	nftPath     string
 
-func loadPolicy(path string) (policyConfig, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return policyConfig{}, err
-	}
-	result := policyConfig{
-		HoneypotPorts: []int{2222},
-		HoneypotLog:   "/var/log/ravelin/honeypot.jsonl",
-		AutoblockTTL:  3600,
-		AutoblockMax:  10000,
-	}
-	section := ""
-	for _, raw := range strings.Split(string(data), "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" {
-			continue
-		}
-		key, value, found := strings.Cut(line, ":")
-		if !found {
-			continue
-		}
-		key = strings.TrimSpace(key)
-		value = strings.TrimSpace(value)
-		indented := len(raw) > 0 && (raw[0] == ' ' || raw[0] == '\t')
-		if !indented {
-			section = key
-			continue
-		}
-		if section == "autoblock" {
-			switch key {
-			case "enabled":
-				result.AutoblockEnabled = value == "true"
-			case "ttl_seconds":
-				if ttl, err := strconv.Atoi(value); err == nil && ttl > 0 {
-					result.AutoblockTTL = ttl
-				}
-			case "max_entries":
-				if maxEntries, err := strconv.Atoi(value); err == nil && maxEntries > 0 {
-					result.AutoblockMax = maxEntries
-				}
-			case "dry_run":
-				result.AutoblockDryRun = value == "true"
-			}
-			continue
-		}
-		if section != "honeypot" {
-			continue
-		}
-		switch key {
-		case "enabled":
-			result.HoneypotEnabled = value == "true"
-		case "ports":
-			if ports := parseIntList(value); len(ports) > 0 {
-				result.HoneypotPorts = ports
-			}
-		case "log_path":
-			result.HoneypotLog = strings.Trim(value, "\"'")
-		}
-	}
-	return result, nil
-}
+	runtime atomic.Pointer[runtimeconfig.Runtime]
 
-func parseIntList(value string) []int {
-	value = strings.TrimSpace(value)
-	value = strings.TrimPrefix(value, "[")
-	value = strings.TrimSuffix(value, "]")
-	result := []int{}
-	for _, part := range strings.Split(value, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		port, err := strconv.Atoi(part)
-		if err != nil {
-			continue
-		}
-		result = append(result, port)
-	}
-	return result
-}
+	mu         sync.Mutex
+	engine     *Managed
+	honeypot   *Managed
+	correlator *Managed
 
-func joinPorts(ports []int) string {
-	parts := make([]string, 0, len(ports))
-	for _, port := range ports {
-		parts = append(parts, strconv.Itoa(port))
-	}
-	return strings.Join(parts, ",")
+	watcher   *fsnotify.Watcher
+	stopCh    chan struct{}
+	stopOnce  sync.Once
+	applyMu   sync.Mutex
+	reconMu   sync.Mutex
+	lastApply atomic.Int64
 }
 
 func backoff(cycle int) time.Duration {
@@ -173,8 +85,17 @@ func (m *Managed) Start() error {
 	m.stopCh = make(chan struct{})
 	m.restartCh = make(chan struct{}, 1)
 	m.doneCh = make(chan struct{})
+	m.stopOnce = sync.Once{}
 	m.mu.Unlock()
 	if err := m.spawn(false); err != nil {
+		m.mu.Lock()
+		if m.doneCh != nil {
+			close(m.doneCh)
+		}
+		m.stopCh = nil
+		m.restartCh = nil
+		m.doneCh = nil
+		m.mu.Unlock()
 		return err
 	}
 	go m.loop()
@@ -313,13 +234,18 @@ func (m *Managed) Signal(sig os.Signal) error {
 
 func (m *Managed) Restart() error {
 	m.mu.Lock()
+	if m.stopCh == nil || m.stoppingLocked() {
+		m.mu.Unlock()
+		return fmt.Errorf("%s is not running", m.name)
+	}
 	cmd := m.cmd
+	restartCh := m.restartCh
 	m.mu.Unlock()
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 	}
 	select {
-	case m.restartCh <- struct{}{}:
+	case restartCh <- struct{}{}:
 	default:
 	}
 	go func() {
@@ -368,87 +294,187 @@ func (m *Managed) State() api.State {
 	return m.state
 }
 
-func New(config string, enginePath string, pythonPath string) (*Manager, error) {
-	policy, err := loadPolicy(config)
+func (m *Manager) snapshot() runtimeconfig.Runtime {
+	if value := m.runtime.Load(); value != nil {
+		return *value
+	}
+	return runtimeconfig.Runtime{}
+}
+
+func (m *Manager) engineCommand() (*exec.Cmd, error) {
+	cfg := m.snapshot()
+	args := []string{
+		"--queue", strconv.Itoa(cfg.Engine.QueueNum),
+		"--rules", cfg.Engine.RulesPath,
+		"--alerts", cfg.Engine.AlertsPath,
+		"--max-queue-len", strconv.Itoa(cfg.Engine.MaxQueueLen),
+	}
+	cmd := exec.Command(m.enginePath, args...)
+	cmd.Stdout = os.Stderr
+	cmd.Stderr = os.Stderr
+	return cmd, nil
+}
+
+func (m *Manager) honeypotCommand() (*exec.Cmd, error) {
+	cfg := m.snapshot()
+	ports := make([]string, 0, len(cfg.Honeypot.Ports))
+	for _, port := range cfg.Honeypot.Ports {
+		ports = append(ports, strconv.Itoa(port))
+	}
+	args := []string{
+		filepath.Join(m.pythonPath, "honeypot.py"),
+		"--bind", cfg.Honeypot.Bind,
+		"--ports", joinStrings(ports, ","),
+		"--log", cfg.Honeypot.LogPath,
+		"--banner", cfg.Honeypot.Banner,
+		"--read-timeout-ms", strconv.Itoa(cfg.Honeypot.ReadTimeoutMS),
+		"--max-read-bytes", strconv.Itoa(cfg.Honeypot.MaxReadBytes),
+		"--rate-limit-count", strconv.Itoa(cfg.Honeypot.RateLimitCount),
+		"--rate-limit-window-seconds", strconv.Itoa(cfg.Honeypot.RateLimitWindowSeconds),
+	}
+	cmd := exec.Command(m.pythonBin, args...)
+	cmd.Stdout = os.Stderr
+	cmd.Stderr = os.Stderr
+	return cmd, nil
+}
+
+func (m *Manager) correlatorCommand() (*exec.Cmd, error) {
+	cfg := m.snapshot()
+	args := []string{
+		filepath.Join(m.pythonPath, "autoblock.py"),
+		"--policy", m.config,
+		"--nft", m.nftPath,
+	}
+	if cfg.Paths.Runtime != "" {
+		args = append(args, "--runtime", cfg.Paths.Runtime)
+	}
+	if cfg.Paths.Rules != "" {
+		args = append(args, "--rules", cfg.Paths.Rules)
+	}
+	if cfg.Paths.Denylist != "" {
+		args = append(args, "--denylist", cfg.Paths.Denylist)
+	}
+	if cfg.Paths.Fingerprint != "" {
+		args = append(args, "--fingerprint", cfg.Paths.Fingerprint)
+	}
+	if cfg.Paths.Lock != "" {
+		args = append(args, "--lock", cfg.Paths.Lock)
+	}
+	if cfg.Paths.Honeypot != "" {
+		args = append(args, "--honeypot-log", cfg.Paths.Honeypot)
+	}
+	if cfg.Paths.Alerts != "" {
+		args = append(args, "--alerts-log", cfg.Paths.Alerts)
+	}
+	if cfg.Paths.Blocks != "" {
+		args = append(args, "--event-log", cfg.Paths.Blocks)
+	}
+	cmd := exec.Command(m.pythonBin, args...)
+	cmd.Stdout = os.Stderr
+	cmd.Stderr = os.Stderr
+	return cmd, nil
+}
+
+func joinStrings(values []string, separator string) string {
+	result := ""
+	for index, value := range values {
+		if index > 0 {
+			result += separator
+		}
+		result += value
+	}
+	return result
+}
+
+type Options struct {
+	Config      string
+	RuntimePath string
+	EnginePath  string
+	PythonPath  string
+	PythonBin   string
+	NftPath     string
+}
+
+func New(config, runtimePath, enginePath, pythonPath string) (*Manager, error) {
+	return NewWithOptions(Options{
+		Config:      config,
+		RuntimePath: runtimePath,
+		EnginePath:  enginePath,
+		PythonPath:  pythonPath,
+	})
+}
+
+func NewWithOptions(opts Options) (*Manager, error) {
+	runtime, err := runtimeconfig.Load(opts.RuntimePath)
 	if err != nil {
 		return nil, err
 	}
-	if policy.AutoblockEnabled {
-		script := filepath.Join(pythonPath, "autoblock.py")
-		if _, err := os.Stat(script); err != nil {
-			return nil, fmt.Errorf(
-				"autoblock is enabled but %s is unavailable: %w", script, err)
-		}
+	pythonBin := opts.PythonBin
+	if pythonBin == "" {
+		pythonBin = "python3"
+	}
+	nftPath := opts.NftPath
+	if nftPath == "" {
+		nftPath = "nft"
 	}
 	manager := &Manager{
-		config:      config,
-		enginePath:  enginePath,
-		pythonPath:  pythonPath,
-		policy:      policy,
+		config:      opts.Config,
+		runtimePath: opts.RuntimePath,
+		enginePath:  opts.EnginePath,
+		pythonPath:  opts.PythonPath,
+		pythonBin:   pythonBin,
+		nftPath:     nftPath,
 		stopCh:      make(chan struct{}),
-		autoblockCh: make(chan struct{}, 1),
 	}
-	manager.engine = newManaged("engine", func() (*exec.Cmd, error) {
-		cmd := exec.Command(enginePath)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		return cmd, nil
-	})
-	manager.honeypot = newManaged("honeypot", func() (*exec.Cmd, error) {
-		args := []string{
-			filepath.Join(pythonPath, "honeypot.py"),
-			"--ports", joinPorts(policy.HoneypotPorts),
-			"--log", policy.HoneypotLog,
+	manager.runtime.Store(&runtime)
+	if runtime.Engine.Enabled {
+		if _, err := os.Stat(opts.EnginePath); err != nil {
+			return nil, fmt.Errorf("engine is enabled but %s is unavailable: %w", opts.EnginePath, err)
 		}
-		cmd := exec.Command("python3", args...)
-		cmd.Stdout = os.Stderr
-		cmd.Stderr = os.Stderr
-		return cmd, nil
-	})
-	manager.autoblock = newManaged("autoblock", func() (*exec.Cmd, error) {
-		args := []string{
-			filepath.Join(pythonPath, "autoblock.py"),
-			"--log", policy.HoneypotLog,
-			"--out", filepath.Join(runtimeDir, autoblockFile),
-			"--ttl", strconv.Itoa(policy.AutoblockTTL),
-			"--max", strconv.Itoa(policy.AutoblockMax),
-			"--autoblock-log", "/var/log/ravelin/autoblock.jsonl",
+	}
+	if runtime.Honeypot.Enabled {
+		if _, err := os.Stat(filepath.Join(opts.PythonPath, "honeypot.py")); err != nil {
+			return nil, fmt.Errorf("honeypot is enabled but its module is unavailable: %w", err)
 		}
-		if policy.AutoblockDryRun {
-			args = append(args, "--dry-run")
+	}
+	if runtime.Autoblock.Enabled {
+		if _, err := os.Stat(filepath.Join(opts.PythonPath, "autoblock.py")); err != nil {
+			return nil, fmt.Errorf("autoblock is enabled but its module is unavailable: %w", err)
 		}
-		cmd := exec.Command("python3", args...)
-		cmd.Stdout = os.Stderr
-		cmd.Stderr = os.Stderr
-		return cmd, nil
-	})
+	}
+	manager.engine = newManaged("engine", manager.engineCommand)
+	manager.honeypot = newManaged("honeypot", manager.honeypotCommand)
+	manager.correlator = newManaged("correlator", manager.correlatorCommand)
 	return manager, nil
 }
 
 func (m *Manager) Start() error {
-	if err := m.engine.Start(); err != nil {
-		return err
+	cfg := m.snapshot()
+	if cfg.Engine.Enabled {
+		if err := m.engine.Start(); err != nil {
+			return err
+		}
 	}
-	if m.policy.HoneypotEnabled {
+	if cfg.Honeypot.Enabled {
 		if err := m.honeypot.Start(); err != nil {
 			m.engine.Stop()
 			return err
 		}
 	}
-	if m.policy.AutoblockEnabled {
-		if err := m.autoblock.Start(); err != nil {
+	if cfg.Autoblock.Enabled {
+		if err := m.correlator.Start(); err != nil {
 			m.engine.Stop()
-			if m.policy.HoneypotEnabled {
+			if cfg.Honeypot.Enabled {
 				m.honeypot.Stop()
 			}
 			return err
 		}
-		m.startAutoblockApply()
 	}
 	if err := m.startWatcher(); err != nil {
 		m.Stop()
 		return err
 	}
+	m.startWatchdog()
 	return nil
 }
 
@@ -457,9 +483,18 @@ func (m *Manager) startWatcher() error {
 	if err != nil {
 		return err
 	}
-	if err := watcher.Add(runtimeDir); err != nil {
-		_ = watcher.Close()
-		return err
+	directories := map[string]bool{}
+	for _, path := range []string{m.runtimePath, m.snapshot().Paths.Rules} {
+		if path == "" {
+			continue
+		}
+		directories[filepath.Dir(path)] = true
+	}
+	for directory := range directories {
+		if err := watcher.Add(directory); err != nil {
+			_ = watcher.Close()
+			return err
+		}
 	}
 	m.watcher = watcher
 	go func() {
@@ -469,21 +504,10 @@ func (m *Manager) startWatcher() error {
 				if !ok {
 					return
 				}
-				name := filepath.Base(event.Name)
-				if name == autoblockFile {
-					if m.policy.AutoblockEnabled &&
-						event.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename) != 0 {
-						m.requestAutoblockApply()
-					}
-					continue
-				}
-				if name != rulesFile {
-					continue
-				}
 				if event.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename) == 0 {
 					continue
 				}
-				_ = m.engine.Signal(syscall.SIGHUP)
+				m.handleEvent(event.Name)
 			case _, ok := <-watcher.Errors:
 				if !ok {
 					return
@@ -496,42 +520,174 @@ func (m *Manager) startWatcher() error {
 	return nil
 }
 
-func (m *Manager) requestAutoblockApply() {
-	select {
-	case m.autoblockCh <- struct{}{}:
-	default:
+func (m *Manager) handleEvent(name string) {
+	cfg := m.snapshot()
+	clean := filepath.Clean(name)
+	if cfg.Paths.Rules != "" && clean == filepath.Clean(cfg.Paths.Rules) {
+		m.mu.Lock()
+		engine := m.engine
+		m.mu.Unlock()
+		if engine != nil {
+			_ = engine.Signal(syscall.SIGHUP)
+		}
+		return
+	}
+	if clean != filepath.Clean(m.runtimePath) {
+		return
+	}
+	if time.Since(time.Unix(0, m.lastApply.Load())) < 2*time.Second {
+		return
+	}
+	if err := m.reconcile(); err != nil {
+		fmt.Fprintf(os.Stderr, "runtime reconcile failed: %v\n", err)
 	}
 }
 
-func (m *Manager) startAutoblockApply() {
+func (m *Manager) startWatchdog() {
+	cfg := m.snapshot()
+	interval := time.Duration(cfg.WatchdogSeconds) * time.Second
+	if interval <= 0 {
+		return
+	}
 	go func() {
-		var last time.Time
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
 		for {
 			select {
 			case <-m.stopCh:
 				return
-			case <-m.autoblockCh:
-				if wait := autoblockApplyInterval - time.Since(last); wait > 0 {
-					select {
-					case <-m.stopCh:
-						return
-					case <-time.After(wait):
-					}
-				}
-				last = time.Now()
-				cmd := exec.Command(
-					"python3",
-					filepath.Join(m.pythonPath, "apply_rules.py"),
-					"--policy", m.config,
-				)
-				cmd.Stdout = os.Stderr
-				cmd.Stderr = os.Stderr
-				if err := cmd.Run(); err != nil {
-					fmt.Fprintf(os.Stderr, "autoblock apply failed: %v\n", err)
-				}
+			case <-ticker.C:
+				m.watchdog()
 			}
 		}
 	}()
+}
+
+func (m *Manager) watchdog() {
+	ctx, cancel := context.WithTimeout(context.Background(), watchdogTimeout)
+	defer cancel()
+	status := firewall.Check(ctx, m.nftPath)
+	if status.Present && status.DefaultDeny {
+		return
+	}
+	reason := "kernel table missing"
+	if status.Present {
+		reason = "kernel table is not default-deny"
+	}
+	if status.Error != "" {
+		reason = status.Error
+	}
+	fmt.Fprintf(os.Stderr, "ravelin watchdog: %s; re-applying policy\n", reason)
+	if _, err := m.apply(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "ravelin watchdog: apply failed: %v\n", err)
+	}
+}
+
+func (m *Manager) commandOptions() firewall.CommandOptions {
+	return firewall.CommandOptions{
+		PythonBin:   m.pythonBin,
+		ApplyScript: filepath.Join(m.pythonPath, "apply_rules.py"),
+		PolicyPath:  m.config,
+		RuntimePath: m.runtimePath,
+		NftPath:     m.nftPath,
+		Timeout:     applyTimeout,
+	}
+}
+
+func (m *Manager) apply(ctx context.Context) (string, error) {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	return m.applyLocked(ctx)
+}
+
+func (m *Manager) applyLocked(ctx context.Context) (string, error) {
+	output, err := firewall.Apply(ctx, m.commandOptions())
+	if err != nil {
+		return output, err
+	}
+	m.lastApply.Store(time.Now().UnixNano())
+	if err := m.reconcile(); err != nil {
+		return output, err
+	}
+	return output, nil
+}
+
+func (m *Manager) Validate() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), applyTimeout)
+	defer cancel()
+	return firewall.Validate(ctx, m.commandOptions())
+}
+
+func (m *Manager) Reload() (string, error) {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), applyTimeout)
+	defer cancel()
+	if output, err := firewall.Validate(ctx, m.commandOptions()); err != nil {
+		return output, err
+	}
+	return m.applyLocked(ctx)
+}
+
+func (m *Manager) reconcile() error {
+	m.reconMu.Lock()
+	defer m.reconMu.Unlock()
+	fresh, err := runtimeconfig.Load(m.runtimePath)
+	if err != nil {
+		return err
+	}
+	old := m.snapshot()
+	m.runtime.Store(&fresh)
+
+	engineChanged := !reflect.DeepEqual(old.Engine, fresh.Engine)
+	honeypotChanged := !reflect.DeepEqual(old.Honeypot, fresh.Honeypot)
+	correlatorChanged := !reflect.DeepEqual(old.Autoblock, fresh.Autoblock)
+
+	m.mu.Lock()
+	oldEngine, oldHoneypot, oldCorrelator := m.engine, m.honeypot, m.correlator
+	if engineChanged {
+		m.engine = newManaged("engine", m.engineCommand)
+	}
+	if honeypotChanged {
+		m.honeypot = newManaged("honeypot", m.honeypotCommand)
+	}
+	if correlatorChanged {
+		m.correlator = newManaged("correlator", m.correlatorCommand)
+	}
+	engine, honeypot, correlator := m.engine, m.honeypot, m.correlator
+	m.mu.Unlock()
+
+	if engineChanged {
+		oldEngine.Stop()
+		if fresh.Engine.Enabled {
+			if err := engine.Start(); err != nil {
+				return err
+			}
+		} else {
+			engine.Stop()
+		}
+	}
+	if honeypotChanged {
+		oldHoneypot.Stop()
+		if fresh.Honeypot.Enabled {
+			if err := honeypot.Start(); err != nil {
+				return err
+			}
+		} else {
+			honeypot.Stop()
+		}
+	}
+	if correlatorChanged {
+		oldCorrelator.Stop()
+		if fresh.Autoblock.Enabled {
+			if err := correlator.Start(); err != nil {
+				return err
+			}
+		} else {
+			correlator.Stop()
+		}
+	}
+	return nil
 }
 
 func (m *Manager) Stop() {
@@ -539,36 +695,76 @@ func (m *Manager) Stop() {
 	if m.watcher != nil {
 		_ = m.watcher.Close()
 	}
-	m.engine.Stop()
-	if m.policy.HoneypotEnabled {
-		m.honeypot.Stop()
+	m.mu.Lock()
+	engine, honeypot, correlator := m.engine, m.honeypot, m.correlator
+	m.mu.Unlock()
+	if engine != nil {
+		engine.Stop()
 	}
-	if m.policy.AutoblockEnabled {
-		m.autoblock.Stop()
+	if honeypot != nil {
+		honeypot.Stop()
+	}
+	if correlator != nil {
+		correlator.Stop()
 	}
 }
 
 func (m *Manager) EngineState() api.State {
-	return m.engine.State()
+	m.mu.Lock()
+	engine := m.engine
+	m.mu.Unlock()
+	if engine == nil {
+		return api.State{}
+	}
+	return engine.State()
 }
 
 func (m *Manager) HoneypotState() api.State {
-	if !m.policy.HoneypotEnabled {
+	m.mu.Lock()
+	honeypot := m.honeypot
+	m.mu.Unlock()
+	if honeypot == nil {
 		return api.State{}
 	}
-	return m.honeypot.State()
+	return honeypot.State()
 }
 
-func (m *Manager) AutoblockState() api.State {
-	if !m.policy.AutoblockEnabled {
+func (m *Manager) CorrelatorState() api.State {
+	m.mu.Lock()
+	correlator := m.correlator
+	m.mu.Unlock()
+	if correlator == nil {
 		return api.State{}
 	}
-	return m.autoblock.State()
+	return correlator.State()
+}
+
+func (m *Manager) HoneypotEnabled() bool {
+	return m.snapshot().Honeypot.Enabled
+}
+
+func (m *Manager) AutoblockEnabled() bool {
+	return m.snapshot().Autoblock.Enabled
+}
+
+func (m *Manager) EngineEnabled() bool {
+	return m.snapshot().Engine.Enabled
+}
+
+func (m *Manager) NftPath() string {
+	return m.nftPath
+}
+
+func (m *Manager) ReloadReport() runtimeconfig.Runtime {
+	return m.snapshot()
 }
 
 func (m *Manager) RestartHoneypot() error {
-	if !m.policy.HoneypotEnabled {
+	m.mu.Lock()
+	honeypot := m.honeypot
+	m.mu.Unlock()
+	if !m.snapshot().Honeypot.Enabled {
 		return fmt.Errorf("honeypot is disabled")
 	}
-	return m.honeypot.Restart()
+	return honeypot.Restart()
 }

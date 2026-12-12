@@ -6,9 +6,10 @@ CFLAGS += $(shell $(PKG_CONFIG) --cflags libnetfilter_queue libmnl)
 LDLIBS += $(shell $(PKG_CONFIG) --libs libnetfilter_queue libmnl) -pthread
 
 BIN := ../bin/ravelin-engine
+TEST_BIN := ../bin/ravelin-rules-test
 OBJS := main.o rules.o
 
-.PHONY: all clean deps-fedora deps-debian deps-arch
+.PHONY: all clean test deps-fedora deps-debian deps-arch
 
 all: $(BIN)
 
@@ -24,8 +25,14 @@ main.o: main.c rules.h
 rules.o: rules.c rules.h jsmn.h
 	$(CC) $(CFLAGS) -c -o $@ rules.c
 
+$(TEST_BIN): rules_test.c rules.o | ../bin
+	$(CC) -O2 -Wall -Wextra -Werror -std=c11 -o $@ rules_test.c rules.o
+
+test: $(TEST_BIN)
+	$(TEST_BIN)
+
 clean:
-	rm -f $(OBJS) $(BIN)
+	rm -f $(OBJS) $(BIN) $(TEST_BIN)
 
 deps-fedora:
 	@echo "sudo dnf install libnetfilter_queue-devel libnfnetlink-devel libmnl-devel"

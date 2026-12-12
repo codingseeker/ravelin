@@ -11,50 +11,63 @@ prior agreement in an issue.
 
 | Layer | Language | Owns |
 |---|---|---|
-| NFQUEUE data plane | C | The packet-inspection engine, the hot path, libnetfilter_queue, and per-verdict JSONL output. |
-| Supervisor and control plane | Go | The daemon, HTTP control API, process supervision, restart policy, and rules-file watching. |
-| Policy and decoy | Python | nftables rule application through the distro bindings, policy parsing, and the standard-library honeypot. |
+| NFQUEUE data plane | C | Packet parsing, SID matching, payload and threshold checks, JSONL alerts. |
+| Supervisor and control plane | Go | The daemon, HTTP API, process supervision, runtime reconciliation, watchdog, and fsnotify. |
+| Policy, rules, correlation, decoy | Python | Schema validation, rule compilation, nftables batches, denylist, correlation, and the standard-library honeypot. |
 
-The Go daemon must build with `CGO_ENABLED=0`. The honeypot must use only the
-Python standard library. Do not install nftables with pip; use
-`python3-nftables` on Fedora and Debian/Ubuntu, or `python-nftables` on Arch.
+The Go daemon must build with `CGO_ENABLED=0`. The Python control plane may
+use the standard library, PyYAML, and the `nft` CLI. Do not add a dependency
+on the `nftables` Python bindings.
 
-## Frozen inter-layer contracts
+## Inter-layer contracts
 
-These contracts are frozen. A change to any of them needs an issue and
-explicit agreement before code review.
+Change any of these only with a documented decision in the pull request that
+changes them.
 
-1. `/etc/ravelin/policy.yaml` is the single source of truth for allow-rules.
-2. `python/apply_rules.py` reads the policy, applies nftables rules, writes
-   `/run/ravelin/rules.json`, and exits 0 on success or non-zero on failure.
-3. The Go daemon watches `/run/ravelin/rules.json` with fsnotify and sends
-   `SIGHUP` to the C engine when the file changes.
-4. The C engine reads `/run/ravelin/rules.json` on start and on `SIGHUP`,
-   binds NFQUEUE number 100, and emits one JSON object per line to stdout.
-5. The Go daemon exposes HTTP on `127.0.0.1:9191` only.
-6. The honeypot logs JSON lines to `/var/log/ravelin/honeypot.jsonl`.
+1. `/etc/ravelin/policy.yaml` is the single source of truth for policy and
+   rules.
+2. `table inet ravelin` is the only table Ravelin may write. Its `input` and
+   `forward` chains are always `drop`.
+3. `inspect` is an input base chain at priority `-10` with policy `accept`,
+   and it is the only chain containing the NFQUEUE rule.
+4. `input` is an input base chain at priority `0` with policy `drop`.
+5. The NFQUEUE rule uses `bypass`.
+6. Snorpy writes `rules.json`, `runtime.json`, the denylist, and the
+   fingerprint atomically.
+7. The Go daemon reads `runtime.json` and does not parse YAML.
+8. The C engine reads `rules.json` on start and `SIGHUP`, and emits one JSON
+   object per line.
+9. The honeypot logs JSON lines to its configured path.
+10. The API binds a configurable loopback address and rejects unknown Host
+    headers.
 
-The nftables table is `table inet ravelin`. No component may modify any other
-nftables table. The queue rule uses `bypass`, and the nftables default-deny
-policy must remain effective if the C engine exits.
+No component may weaken default-deny, replace the table without a single
+atomic batch, or make the inspection engine the only enforcement point.
+
+## Comments and documentation
+
+Purposeful comments and docstrings are allowed when they explain a security
+invariant, a schema, a non-obvious protocol detail, or why an apparently
+redundant rule exists. Do not add decorative banners, commented-out code, or
+comments that merely restate the next line. Design intent belongs in
+`architecture.md` and `README.md`.
 
 ## Before opening a pull request
 
-Run both of these from the repository root:
+Run all of these from the repository root:
 
 ```sh
 make all
+go test ./...
+go vet ./...
+python3 -m unittest discover -s tests -v
+bash -n scripts/*.sh
 sudo scripts/smoke_test.sh
 ```
 
 `make all` must build the C engine and the static Go daemon. The smoke test
 must pass on a disposable Fedora or Debian/Ubuntu host; it needs root because
-it applies and removes `table inet ravelin`. Also run:
-
-```sh
-bash -n scripts/*.sh
-go vet ./...
-```
+it applies and removes `table inet ravelin`.
 
 State in the pull request which distribution and kernel you tested, and paste
 the smoke-test summary. Do not submit a change that leaves the smoke test
@@ -72,9 +85,12 @@ failing or that weakens the fail-safe behavior.
 ## Pull request checklist
 
 - [ ] The change stays inside its owning language layer.
-- [ ] No frozen contract changed without prior agreement.
+- [ ] No inter-layer contract changed without prior agreement.
+- [ ] Unknown policy keys and malformed rules fail closed.
 - [ ] `make all` passes.
+- [ ] `go test ./...` passes.
 - [ ] `go vet ./...` passes.
+- [ ] `python3 -m unittest discover -s tests -v` passes.
 - [ ] `bash -n scripts/*.sh` passes.
 - [ ] `sudo scripts/smoke_test.sh` passes on a disposable host.
 - [ ] The fail-safe path still leaves nftables default-deny in force.

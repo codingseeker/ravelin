@@ -7,14 +7,19 @@ GO      ?= go
 GOFLAGS ?=
 
 C_SRCS  := $(wildcard c-engine/*.c)
-GO_SRCS := $(wildcard cmd/ravelin/*.go internal/orchestrator/*.go internal/api/*.go)
+GO_SRCS := $(wildcard cmd/ravelin/*.go internal/*/*.go)
 
-.PHONY: all c go clean
+.PHONY: all c go test clean
 
 all: c go
 
 c:
 	$(MAKE) -C c-engine
+
+test:
+	$(MAKE) -C c-engine test
+	$(GO) test ./...
+	python3 -m unittest discover -s tests -v
 
 go:
 	@if [ -z '$(GO_SRCS)' ]; then \
@@ -26,4 +31,5 @@ go:
 	CGO_ENABLED=0 $(GO) build -buildvcs=false -o bin/ravelin-daemon ./cmd/ravelin
 
 clean:
+	$(MAKE) -C c-engine clean
 	rm -rf bin

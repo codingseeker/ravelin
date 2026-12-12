@@ -1,0 +1,450 @@
+import ipaddress
+import json
+import subprocess
+from dataclasses import dataclass
+
+from .errors import NftError
+
+TABLE_FAMILY = "inet"
+TABLE_NAME = "ravelin"
+VOLATILE_FIELDS = {"handle", "packets", "bytes", "counter"}
+CHAIN_FIELDS = {"family", "table", "name", "type", "hook", "prio", "policy"}
+RULE_FIELDS = {"family", "table", "chain", "expr"}
+PROTOCOL_NAMES = {
+    "icmp": 1,
+    "tcp": 6,
+    "udp": 17,
+    "gre": 47,
+    "esp": 50,
+    "ah": 51,
+    "ipv6-icmp": 58,
+    "sctp": 132,
+    "mh": 135,
+}
+
+
+@dataclass
+class Snapshot:
+    present: bool
+    chains: list
+    rules: list
+    raw: dict
+
+
+def _add_rule(chain, expr):
+    return {
+        "add": {
+            "rule": {
+                "family": TABLE_FAMILY,
+                "table": TABLE_NAME,
+                "chain": chain,
+                "expr": expr,
+            }
+        }
+    }
+
+
+def _match(left, right):
+    return {"match": {"op": "==", "left": left, "right": right}}
+
+
+def _payload(protocol, field):
+    return {"payload": {"protocol": protocol, "field": field}}
+
+
+def _network_expr(value):
+    network = ipaddress.ip_network(value, strict=False)
+    if network.prefixlen == network.max_prefixlen:
+        return str(network.network_address)
+    return {
+        "prefix": {
+            "addr": str(network.network_address),
+            "len": network.prefixlen,
+        }
+    }
+
+
+def _address_drop(protocol, networks):
+    return _add_rule("input", [
+        _match(_payload(protocol, "saddr"),
+               {"set": sorted(
+                   (_network_expr(value) for value in networks),
+                   key=lambda item: json.dumps(item, sort_keys=True))}),
+        {"drop": None},
+    ])
+
+
+def _port_accept(protocol, ports):
+    return _add_rule("input", [
+        _match(_payload(protocol, "dport"), {"set": sorted(ports)}),
+        {"accept": None},
+    ])
+
+
+def _split_networks(values):
+    ipv4 = []
+    ipv6 = []
+    for value in values:
+        network = ipaddress.ip_network(value, strict=False)
+        text = str(network)
+        if network.version == 4:
+            ipv4.append(text)
+        else:
+            ipv6.append(text)
+    return sorted(set(ipv4)), sorted(set(ipv6))
+
+
+def honeypot_allow_ports(policy):
+    ports = set(policy.allow_inbound_tcp)
+    if policy.honeypot.enabled and policy.honeypot.open_firewall:
+        ports.update(policy.honeypot.ports)
+    return sorted(ports)
+
+
+def build_ruleset(policy, denylist=None):
+    denylist = list(denylist or [])
+    ipv4_drop, ipv6_drop = _split_networks(
+        list(policy.inline_drop) + denylist)
+
+    commands = [
+        {"add": {"table": {"family": TABLE_FAMILY, "name": TABLE_NAME}}},
+        {"add": {"chain": {
+            "family": TABLE_FAMILY,
+            "table": TABLE_NAME,
+            "name": "inspect",
+            "type": "filter",
+            "hook": "input",
+            "prio": -10,
+            "policy": "accept",
+        }}},
+        {"add": {"chain": {
+            "family": TABLE_FAMILY,
+            "table": TABLE_NAME,
+            "name": "input",
+            "type": "filter",
+            "hook": "input",
+            "prio": 0,
+            "policy": policy.default_policy,
+        }}},
+        {"add": {"chain": {
+            "family": TABLE_FAMILY,
+            "table": TABLE_NAME,
+            "name": "forward",
+            "type": "filter",
+            "hook": "forward",
+            "prio": 0,
+            "policy": "drop",
+        }}},
+        {"add": {"chain": {
+            "family": TABLE_FAMILY,
+            "table": TABLE_NAME,
+            "name": "output",
+            "type": "filter",
+            "hook": "output",
+            "prio": 0,
+            "policy": "accept",
+        }}},
+    ]
+
+    if policy.engine.enabled:
+        commands.append(_add_rule("inspect", [
+            {"queue": {
+                "num": policy.engine.queue_num,
+                "flags": "bypass",
+            }},
+        ]))
+
+    if ipv4_drop:
+        commands.append(_address_drop("ip", ipv4_drop))
+    if ipv6_drop:
+        commands.append(_address_drop("ip6", ipv6_drop))
+
+    commands.append(_add_rule("input", [
+        _match({"ct": {"key": "state"}}, {"set": ["established", "related"]}),
+        {"accept": None},
+    ]))
+    commands.append(_add_rule("input", [
+        _match({"meta": {"key": "iifname"}}, "lo"),
+        {"accept": None},
+    ]))
+
+    if policy.allow_icmp:
+        commands.append(_add_rule("input", [
+            _match(_payload("ip", "protocol"), 1),
+            {"accept": None},
+        ]))
+        commands.append(_add_rule("input", [
+            _match(_payload("ip6", "nexthdr"), 58),
+            {"accept": None},
+        ]))
+
+    if policy.allow_dhcpv6:
+        commands.append(_add_rule("input", [
+            _match(_payload("ip6", "nexthdr"), 17),
+            _match(_payload("udp", "dport"), {"set": [546, 547]}),
+            {"accept": None},
+        ]))
+
+    tcp_ports = honeypot_allow_ports(policy)
+    if tcp_ports:
+        commands.append(_port_accept("tcp", tcp_ports))
+    if policy.allow_inbound_udp:
+        commands.append(_port_accept("udp", policy.allow_inbound_udp))
+
+    return {"nftables": commands}
+
+
+def panic_ruleset():
+    commands = [
+        {"add": {"table": {"family": TABLE_FAMILY, "name": TABLE_NAME}}},
+        {"add": {"chain": {
+            "family": TABLE_FAMILY, "table": TABLE_NAME, "name": "inspect",
+            "type": "filter", "hook": "input", "prio": -10,
+            "policy": "accept",
+        }}},
+        {"add": {"chain": {
+            "family": TABLE_FAMILY, "table": TABLE_NAME, "name": "input",
+            "type": "filter", "hook": "input", "prio": 0,
+            "policy": "drop",
+        }}},
+        {"add": {"chain": {
+            "family": TABLE_FAMILY, "table": TABLE_NAME, "name": "forward",
+            "type": "filter", "hook": "forward", "prio": 0,
+            "policy": "drop",
+        }}},
+        {"add": {"chain": {
+            "family": TABLE_FAMILY, "table": TABLE_NAME, "name": "output",
+            "type": "filter", "hook": "output", "prio": 0,
+            "policy": "accept",
+        }}},
+        _add_rule("input", [
+            _match({"ct": {"key": "state"}},
+                   {"set": ["established", "related"]}),
+            {"accept": None},
+        ]),
+        _add_rule("input", [
+            _match({"meta": {"key": "iifname"}}, "lo"),
+            {"accept": None},
+        ]),
+        _add_rule("input", [
+            _match(_payload("ip6", "nexthdr"), 58),
+            {"accept": None},
+        ]),
+        _add_rule("input", [
+            _match(_payload("ip6", "nexthdr"), 17),
+            _match(_payload("udp", "dport"), {"set": [546, 547]}),
+            {"accept": None},
+        ]),
+        _add_rule("input", [
+            _match(_payload("udp", "dport"), {"set": [68]}),
+            {"accept": None},
+        ]),
+    ]
+    return {"nftables": commands}
+
+
+def _canonical_string(value):
+    try:
+        return str(ipaddress.ip_address(value))
+    except (TypeError, ValueError):
+        return value
+
+
+def _prefix_string(value):
+    if isinstance(value, dict) and set(value) == {"prefix"}:
+        prefix = value["prefix"]
+        if isinstance(prefix, dict) and "addr" in prefix and "len" in prefix:
+            try:
+                network = ipaddress.ip_network(
+                    f"{prefix['addr']}/{prefix['len']}", strict=False)
+            except (TypeError, ValueError):
+                return None
+            return str(network)
+    return None
+
+
+def _normalise_protocol(value):
+    if isinstance(value, str):
+        return PROTOCOL_NAMES.get(value, value)
+    if isinstance(value, dict) and set(value) == {"set"}:
+        return {"set": [_normalise_protocol(item) for item in value["set"]]}
+    return value
+
+
+def _normalise_match(match):
+    left = match.get("left")
+    if not isinstance(left, dict):
+        return
+    ct = left.get("ct")
+    if isinstance(ct, dict) and ct.get("key") == "state":
+        if match.get("op") == "in":
+            match["op"] = "=="
+        right = match.get("right")
+        if isinstance(right, list):
+            items = sorted(set(str(item) for item in right))
+            match["right"] = items[0] if len(items) == 1 else {"set": items}
+        return
+    payload = left.get("payload")
+    if not isinstance(payload, dict):
+        return
+    if payload.get("field") in ("protocol", "nexthdr"):
+        match["right"] = _normalise_protocol(match.get("right"))
+
+
+def _normalise_queue(queue):
+    flags = queue.get("flags")
+    if isinstance(flags, str):
+        items = [item.strip() for item in flags.split(",") if item.strip()]
+    elif isinstance(flags, list):
+        items = [str(item) for item in flags]
+    else:
+        return
+    queue["flags"] = ",".join(sorted(set(items)))
+
+
+def _canonical(value):
+    if isinstance(value, dict):
+        prefix = _prefix_string(value)
+        if prefix is not None:
+            return prefix
+        if set(value) == {"set"}:
+            items = [_canonical(item) for item in value["set"]]
+            items.sort(key=lambda item: json.dumps(item, sort_keys=True))
+            if len(items) == 1:
+                return items[0]
+            return {"set": items}
+        result = {}
+        for key in sorted(value):
+            if key in VOLATILE_FIELDS:
+                continue
+            result[key] = _canonical(value[key])
+        match = result.get("match")
+        if isinstance(match, dict):
+            _normalise_match(match)
+        queue = result.get("queue")
+        if isinstance(queue, dict):
+            _normalise_queue(queue)
+        return result
+    if isinstance(value, list):
+        return [_canonical(item) for item in value]
+    if isinstance(value, str):
+        return _canonical_string(value)
+    return value
+
+
+def _sort_key(value):
+    return json.dumps(value, sort_keys=True, default=str)
+
+
+def target_state(ruleset):
+    chains = []
+    rules = []
+    for command in ruleset.get("nftables", []):
+        add = command.get("add")
+        if not isinstance(add, dict):
+            continue
+        chain = add.get("chain")
+        if isinstance(chain, dict):
+            chains.append(_canonical(chain))
+            continue
+        rule = add.get("rule")
+        if isinstance(rule, dict):
+            rules.append(_canonical(rule))
+    return _state(chains, rules)
+
+
+def _state(chains, rules):
+    clean_chains = []
+    for chain in chains:
+        clean_chains.append({
+            key: chain[key] for key in CHAIN_FIELDS if key in chain
+        })
+    clean_rules = []
+    for rule in rules:
+        clean_rules.append({
+            key: rule[key] for key in RULE_FIELDS if key in rule
+        })
+    clean_chains.sort(key=lambda item: _sort_key(
+        {"family": item.get("family"), "name": item.get("name")}))
+    clean_rules.sort(key=lambda item: item.get("chain") or "")
+    return {"chains": clean_chains, "rules": clean_rules}
+
+
+def snapshot_from_json(doc):
+    chains = []
+    rules = []
+    for item in doc.get("nftables", []):
+        chain = item.get("chain")
+        if isinstance(chain, dict):
+            chains.append(_canonical(chain))
+            continue
+        rule = item.get("rule")
+        if isinstance(rule, dict):
+            rules.append(_canonical(rule))
+    state = _state(chains, rules)
+    return Snapshot(True, state["chains"], state["rules"], doc)
+
+
+def list_table(nft_path, family=TABLE_FAMILY, table=TABLE_NAME, timeout=5):
+    try:
+        proc = subprocess.run(
+            [nft_path, "-j", "list", "table", family, table],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise NftError(f"cannot run {nft_path}: {exc}") from exc
+    if proc.returncode != 0:
+        message = (proc.stderr or proc.stdout or "").strip()
+        lowered = message.lower()
+        if ("no such file or directory" in lowered
+                or "does not exist" in lowered
+                or "not found" in lowered):
+            return Snapshot(False, [], [], {})
+        raise NftError(message or f"nft exited with status {proc.returncode}")
+    if not proc.stdout.strip():
+        raise NftError("nft returned no JSON output")
+    try:
+        doc = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise NftError(f"nft returned invalid JSON: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise NftError("nft JSON root is not an object")
+    return snapshot_from_json(doc)
+
+
+def apply_batch(nft_path, ruleset, table_present, timeout=15):
+    commands = list(ruleset.get("nftables", []))
+    if table_present:
+        commands.insert(0, {
+            "delete": {"table": {
+                "family": TABLE_FAMILY,
+                "name": TABLE_NAME,
+            }}
+        })
+    payload = json.dumps({"nftables": commands}, separators=(",", ":"))
+    try:
+        proc = subprocess.run(
+            [nft_path, "-j", "-f", "-"],
+            input=payload,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise NftError(f"cannot run {nft_path}: {exc}") from exc
+    if proc.returncode != 0:
+        reason = (proc.stderr or proc.stdout or "").strip()
+        raise NftError(reason or f"nft exited with status {proc.returncode}")
+
+
+def apply_panic(nft_path, snapshot=None, timeout=15):
+    if snapshot is None:
+        snapshot = list_table(nft_path)
+    if snapshot.present:
+        return False
+    apply_batch(nft_path, panic_ruleset(), False, timeout=timeout)
+    return True

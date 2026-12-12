@@ -1,0 +1,161 @@
+package runtimeconfig
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+)
+
+type Paths struct {
+	RuntimeDir  string `json:"runtime_dir"`
+	Rules       string `json:"rules"`
+	Runtime     string `json:"runtime"`
+	Denylist    string `json:"denylist"`
+	Fingerprint string `json:"fingerprint"`
+	Lock        string `json:"lock"`
+	Alerts      string `json:"alerts"`
+	Honeypot    string `json:"honeypot"`
+	Blocks      string `json:"blocks"`
+}
+
+type Engine struct {
+	Enabled     bool   `json:"enabled"`
+	QueueNum    int    `json:"queue_num"`
+	QueueBypass bool   `json:"queue_bypass"`
+	MaxQueueLen int    `json:"max_queue_len"`
+	RulesPath   string `json:"rules_path"`
+	AlertsPath  string `json:"alerts_path"`
+}
+
+type Honeypot struct {
+	Enabled                bool   `json:"enabled"`
+	Bind                   string `json:"bind"`
+	Ports                  []int  `json:"ports"`
+	Banner                 string `json:"banner"`
+	ReadTimeoutMS          int    `json:"read_timeout_ms"`
+	MaxReadBytes           int    `json:"max_read_bytes"`
+	RateLimitCount         int    `json:"rate_limit_count"`
+	RateLimitWindowSeconds int    `json:"rate_limit_window_seconds"`
+	OpenFirewall           bool   `json:"open_firewall"`
+	LogPath                string `json:"log_path"`
+}
+
+type Autoblock struct {
+	Enabled            bool     `json:"enabled"`
+	TTLSeconds         int      `json:"ttl_seconds"`
+	MaxEntries         int      `json:"max_entries"`
+	DryRun             bool     `json:"dry_run"`
+	Allowlist          []string `json:"allowlist"`
+	Sources            []string `json:"sources"`
+	BlockOnHoneypotTag bool     `json:"block_on_honeypot_tag"`
+	DenylistPath       string   `json:"denylist_path"`
+	EventLogPath       string   `json:"event_log_path"`
+}
+
+type Runtime struct {
+	Version         int       `json:"version"`
+	PolicyPath      string    `json:"policy_path"`
+	Paths           Paths     `json:"paths"`
+	Engine          Engine    `json:"engine"`
+	Honeypot        Honeypot  `json:"honeypot"`
+	Autoblock       Autoblock `json:"autoblock"`
+	WatchdogSeconds int       `json:"watchdog_seconds"`
+	RuleCount       int       `json:"rule_count"`
+	Fingerprint     string    `json:"fingerprint"`
+}
+
+func Load(path string) (Runtime, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Runtime{}, err
+	}
+	var result Runtime
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&result); err != nil {
+		return Runtime{}, fmt.Errorf("invalid runtime config %s: %w", path, err)
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		return Runtime{}, fmt.Errorf("invalid runtime config %s: trailing data", path)
+	}
+	if err := result.Validate(); err != nil {
+		return Runtime{}, err
+	}
+	return result, nil
+}
+
+func (r Runtime) Validate() error {
+	if r.Version != 2 {
+		return fmt.Errorf("runtime version must be 2, got %d", r.Version)
+	}
+	if r.PolicyPath == "" {
+		return fmt.Errorf("runtime policy_path must not be empty")
+	}
+	paths := map[string]string{
+		"runtime_dir": r.Paths.RuntimeDir,
+		"rules":       r.Paths.Rules,
+		"runtime":     r.Paths.Runtime,
+		"denylist":    r.Paths.Denylist,
+		"fingerprint": r.Paths.Fingerprint,
+		"lock":        r.Paths.Lock,
+		"alerts":      r.Paths.Alerts,
+		"honeypot":    r.Paths.Honeypot,
+		"blocks":      r.Paths.Blocks,
+	}
+	for name, value := range paths {
+		if value == "" {
+			return fmt.Errorf("runtime paths.%s must not be empty", name)
+		}
+		if !filepath.IsAbs(value) {
+			return fmt.Errorf("runtime paths.%s must be absolute", name)
+		}
+	}
+	if r.Engine.QueueNum < 0 || r.Engine.QueueNum > 65535 {
+		return fmt.Errorf("runtime engine.queue_num is out of range")
+	}
+	if r.Engine.MaxQueueLen <= 0 {
+		return fmt.Errorf("runtime engine.max_queue_len must be positive")
+	}
+	if r.Engine.Enabled && !r.Engine.QueueBypass {
+		return fmt.Errorf("runtime engine.queue_bypass must be true when enabled")
+	}
+	if r.Engine.RulesPath == "" || r.Engine.AlertsPath == "" {
+		return fmt.Errorf("runtime engine rules_path and alerts_path are required")
+	}
+	if r.Honeypot.Enabled {
+		if len(r.Honeypot.Ports) == 0 {
+			return fmt.Errorf("runtime honeypot.ports must not be empty")
+		}
+		for _, port := range r.Honeypot.Ports {
+			if port < 1 || port > 65535 {
+				return fmt.Errorf("runtime honeypot port %d is out of range", port)
+			}
+		}
+		if r.Honeypot.Bind == "" {
+			return fmt.Errorf("runtime honeypot.bind must not be empty")
+		}
+		if r.Honeypot.ReadTimeoutMS <= 0 || r.Honeypot.MaxReadBytes <= 0 {
+			return fmt.Errorf("runtime honeypot limits must be positive")
+		}
+	}
+	if r.Autoblock.Enabled {
+		if r.Autoblock.TTLSeconds <= 0 || r.Autoblock.MaxEntries <= 0 {
+			return fmt.Errorf("runtime autoblock ttl and max must be positive")
+		}
+		if r.Autoblock.DenylistPath == "" || r.Autoblock.EventLogPath == "" {
+			return fmt.Errorf("runtime autoblock paths are required")
+		}
+		for _, source := range r.Autoblock.Sources {
+			if source != "honeypot" && source != "alerts" {
+				return fmt.Errorf("runtime autoblock source %q is invalid", source)
+			}
+		}
+	}
+	if r.WatchdogSeconds < 0 {
+		return fmt.Errorf("runtime watchdog_seconds must be >= 0")
+	}
+	return nil
+}

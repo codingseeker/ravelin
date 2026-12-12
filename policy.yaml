@@ -1,18 +1,79 @@
-version: 1
+version: 2
+
+# Default-deny is mandatory. Snorpy rejects any other value.
 default_policy: drop
-allow_inbound_tcp: [22, 80, 443]
-allow_inbound_udp: []
-allow_icmp: true
+
+allow:
+  inbound_tcp: [22, 80, 443]
+  inbound_udp: []
+  icmp: true
+  dhcpv6: true
+
+# Addresses listed here are dropped before established, loopback, and allow
+# rules, so a block also cuts flows that are already open.
 inline_drop: []
-nfqueue:
+
+engine:
+  # Enable after installing the engine and verifying NFQUEUE support.
   enabled: false
   queue_num: 100
+  # A bypass queue fails open for inspection, never for the firewall.
+  queue_bypass: true
+  max_queue_len: 4096
+
 honeypot:
   enabled: true
+  bind: 0.0.0.0
   ports: [2222]
-  log_path: /var/log/ravelin/honeypot.jsonl
+  banner: "SSH-2.0-OpenSSH_9.3"
+  read_timeout_ms: 2000
+  max_read_bytes: 512
+  rate_limit_count: 10
+  rate_limit_window_seconds: 60
+  # Honeypot ports are added to the inbound TCP allow set automatically.
+  open_firewall: true
+
 autoblock:
   enabled: false
   ttl_seconds: 3600
   max_entries: 10000
   dry_run: false
+  allowlist: []
+  sources: [honeypot, alerts]
+  block_on_honeypot_tag: false
+
+# Optional Snort-style .rules files, relative to this policy or absolute.
+rule_files: []
+
+rules:
+  - sid: 1000001
+    rev: 1
+    action: alert
+    msg: "SSH banner seen on decoy port"
+    proto: tcp
+    dport: 2222
+    payload:
+      pattern: "SSH-"
+      encoding: ascii
+      depth: 64
+    threshold:
+      track: by_src
+      count: 20
+      seconds: 60
+  - sid: 1000002
+    rev: 1
+    action: block
+    msg: "Telnet scanner"
+    proto: tcp
+    dport: 23
+    ttl_seconds: 600
+  - sid: 1000003
+    rev: 1
+    action: honeypot-tag
+    msg: "Decoy SSH probe"
+    proto: tcp
+    dport: 2222
+    payload:
+      pattern: "SSH-"
+      depth: 64
+    tag: ssh-decoy

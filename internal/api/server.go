@@ -1,18 +1,17 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"net"
 	"net/http"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/codingseeker/ravelin/internal/firewall"
 )
 
-const ListenAddress = "127.0.0.1:9191"
+const DefaultAddress = "127.0.0.1:9191"
 
 type State struct {
 	Running  bool `json:"running"`
@@ -22,28 +21,40 @@ type State struct {
 }
 
 type Health struct {
-	OK          bool   `json:"ok"`
-	KernelTable string `json:"kernel_table"`
-	Engine      State  `json:"engine"`
-	Honeypot    State  `json:"honeypot"`
-	Autoblock   State  `json:"autoblock"`
+	OK               bool   `json:"ok"`
+	KernelTable      string `json:"kernel_table"`
+	DefaultDeny      bool   `json:"default_deny"`
+	EngineEnabled    bool   `json:"engine_enabled"`
+	Engine           State  `json:"engine"`
+	HoneypotEnabled  bool   `json:"honeypot_enabled"`
+	Honeypot         State  `json:"honeypot"`
+	AutoblockEnabled bool   `json:"autoblock_enabled"`
+	Autoblock        State  `json:"autoblock"`
 }
 
 type Supervisor interface {
 	EngineState() State
 	HoneypotState() State
-	AutoblockState() State
+	CorrelatorState() State
+	EngineEnabled() bool
+	HoneypotEnabled() bool
+	AutoblockEnabled() bool
+	Reload() (string, error)
+	Validate() (string, error)
 	RestartHoneypot() error
+	NftPath() string
 }
 
 type Server struct {
 	listener   net.Listener
 	supervisor Supervisor
-	config     string
-	python     string
+	address    string
 }
 
-func New(address string, supervisor Supervisor, config string, python string) (*Server, error) {
+func New(address string, supervisor Supervisor) (*Server, error) {
+	if address == "" {
+		address = DefaultAddress
+	}
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		return nil, err
@@ -51,14 +62,15 @@ func New(address string, supervisor Supervisor, config string, python string) (*
 	return &Server{
 		listener:   listener,
 		supervisor: supervisor,
-		config:     config,
-		python:     python,
+		address:    address,
 	}, nil
 }
 
 func (s *Server) Serve() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/policy/validate", s.handleValidate)
+	mux.HandleFunc("/policy/reload", s.handleReload)
 	mux.HandleFunc("/rules/reload", s.handleReload)
 	mux.HandleFunc("/honeypot/restart", s.handleHoneypotRestart)
 	server := &http.Server{Handler: s.hostGuard(mux)}
@@ -69,9 +81,27 @@ func (s *Server) Close() error {
 	return s.listener.Close()
 }
 
+func (s *Server) allowedHosts() map[string]bool {
+	host, port, err := net.SplitHostPort(s.address)
+	if err != nil {
+		return map[string]bool{strings.ToLower(s.address): true}
+	}
+	allowed := map[string]bool{
+		strings.ToLower(net.JoinHostPort(host, port)): true,
+	}
+	switch host {
+	case "127.0.0.1", "::1", "0.0.0.0", "::":
+		allowed[strings.ToLower(net.JoinHostPort("localhost", port))] = true
+		allowed[strings.ToLower(net.JoinHostPort("127.0.0.1", port))] = true
+		allowed[strings.ToLower(net.JoinHostPort("::1", port))] = true
+	}
+	return allowed
+}
+
 func (s *Server) hostGuard(next http.Handler) http.Handler {
+	allowed := s.allowedHosts()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Host != ListenAddress && !strings.EqualFold(r.Host, "localhost:9191") {
+		if !allowed[strings.ToLower(r.Host)] {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"ok":false,"reason":"invalid host"}`))
 			return
@@ -85,23 +115,54 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	kernelTable := "missing"
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	if err := exec.CommandContext(ctx, "nft", "list", "table", "inet", "ravelin").Run(); err == nil {
+	status := firewall.Check(ctx, s.supervisor.NftPath())
+	kernelTable := "missing"
+	if status.Present {
 		kernelTable = "present"
 	}
 	engine := s.supervisor.EngineState()
 	honeypot := s.supervisor.HoneypotState()
-	autoblock := s.supervisor.AutoblockState()
+	autoblock := s.supervisor.CorrelatorState()
+	engineEnabled := s.supervisor.EngineEnabled()
+	honeypotEnabled := s.supervisor.HoneypotEnabled()
+	autoblockEnabled := s.supervisor.AutoblockEnabled()
+	ok := status.Present && status.DefaultDeny &&
+		(!engineEnabled || engine.Running) &&
+		(!honeypotEnabled || honeypot.Running) &&
+		(!autoblockEnabled || autoblock.Running)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(Health{
-		OK:          kernelTable == "present" && engine.Running && honeypot.Running,
-		KernelTable: kernelTable,
-		Engine:      engine,
-		Honeypot:    honeypot,
-		Autoblock:   autoblock,
+		OK:               ok,
+		KernelTable:      kernelTable,
+		DefaultDeny:      status.DefaultDeny,
+		EngineEnabled:    engineEnabled,
+		Engine:           engine,
+		HoneypotEnabled:  honeypotEnabled,
+		Honeypot:         honeypot,
+		AutoblockEnabled: autoblockEnabled,
+		Autoblock:        autoblock,
+	})
+}
+
+func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	output, err := s.supervisor.Validate()
+	if err != nil {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		writeOutput(w, output, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":     true,
+		"output": output,
 	})
 }
 
@@ -110,17 +171,18 @@ func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	cmd := exec.Command("python3", filepath.Join(s.python, "apply_rules.py"), "--policy", s.config)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	output, err := s.supervisor.Reload()
+	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write(stderr.Bytes())
+		writeOutput(w, output, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`{"ok":true}`))
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":     true,
+		"output": output,
+	})
 }
 
 func (s *Server) handleHoneypotRestart(w http.ResponseWriter, r *http.Request) {
@@ -130,10 +192,19 @@ func (s *Server) handleHoneypotRestart(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.supervisor.RestartHoneypot(); err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(err.Error()))
+		writeOutput(w, "", err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"ok":true}`))
+}
+
+func writeOutput(w http.ResponseWriter, output string, err error) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":     false,
+		"error":  err.Error(),
+		"output": output,
+	})
 }

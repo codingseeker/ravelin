@@ -6,7 +6,15 @@
     notifempty
     copytruncate
 }
-/var/log/ravelin/autoblock.jsonl {
+/var/log/ravelin/alerts.jsonl {
+    daily
+    rotate 14
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+/var/log/ravelin/blocks.jsonl {
     daily
     rotate 14
     compress

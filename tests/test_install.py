@@ -58,6 +58,11 @@ class InstallUninstallTests(unittest.TestCase):
             shutil.copy2(ROOT / "scripts" / name, self.repo / "scripts" / name)
         for source in (ROOT / "python").glob("*.py"):
             shutil.copy2(source, self.repo / "python" / source.name)
+        snorpy_src = ROOT / "python" / "snorpy"
+        snorpy_dst = self.repo / "python" / "snorpy"
+        snorpy_dst.mkdir()
+        for source in snorpy_src.glob("*.py"):
+            shutil.copy2(source, snorpy_dst / source.name)
         for name in ("ravelin.service", "ravelin-honeypot.service",
                      "ravelin.logrotate"):
             shutil.copy2(ROOT / "systemd" / name, self.repo / "systemd" / name)
@@ -109,21 +114,27 @@ class InstallUninstallTests(unittest.TestCase):
         logdir = self.base / "var/log/ravelin"
         logdir.mkdir(parents=True, exist_ok=True)
         honeypot = logdir / "honeypot.jsonl"
-        autoblock = logdir / "autoblock.jsonl"
+        alerts = logdir / "alerts.jsonl"
+        blocks = logdir / "blocks.jsonl"
         honeypot.write_text('{"event":"connect"}\n', encoding="utf-8")
-        autoblock.write_text('{"event":"block"}\n', encoding="utf-8")
+        alerts.write_text('{"event":"alert"}\n', encoding="utf-8")
+        blocks.write_text('{"event":"block"}\n', encoding="utf-8")
         debug = self.run_ns("rotate-dry")
         self.assertEqual(debug.returncode, 0, debug.stderr)
         forced = self.run_ns("rotate")
         self.assertEqual(forced.returncode, 0, forced.stderr)
         self.assertTrue(pathlib.Path(str(honeypot) + ".1.gz").exists())
-        self.assertTrue(pathlib.Path(str(autoblock) + ".1.gz").exists())
+        self.assertTrue(pathlib.Path(str(alerts) + ".1.gz").exists())
+        self.assertTrue(pathlib.Path(str(blocks) + ".1.gz").exists())
         with honeypot.open("a", encoding="utf-8") as handle:
             handle.write('{"event":"connect","src_ip":"203.0.113.9"}\n')
-        with autoblock.open("a", encoding="utf-8") as handle:
+        with alerts.open("a", encoding="utf-8") as handle:
+            handle.write('{"event":"alert","src":"203.0.113.9"}\n')
+        with blocks.open("a", encoding="utf-8") as handle:
             handle.write('{"event":"block","ip":"203.0.113.9"}\n')
         self.assertEqual(len(honeypot.read_text(encoding="utf-8").splitlines()), 1)
-        self.assertEqual(len(autoblock.read_text(encoding="utf-8").splitlines()), 1)
+        self.assertEqual(len(alerts.read_text(encoding="utf-8").splitlines()), 1)
+        self.assertEqual(len(blocks.read_text(encoding="utf-8").splitlines()), 1)
 
     def test_uninstall_is_idempotent_and_removes_only_ravelin_config(self):
         self.dest.write_text("ravelin\n", encoding="utf-8")

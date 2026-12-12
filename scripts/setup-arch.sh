@@ -38,7 +38,6 @@ PACKAGES=(
     nftables
     python
     python-pyyaml
-    python-nftables
     jq
 )
 

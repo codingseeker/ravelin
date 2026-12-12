@@ -4,7 +4,7 @@ Two units are provided:
 
 | Unit | Role |
 |---|---|
-| `ravelin.service` | Runs the Go supervisor, which starts the C engine and, when enabled, the honeypot. |
+| `ravelin.service` | Validates and applies policy, then runs the Go supervisor, which starts the C engine and, when enabled, the honeypot and correlator. |
 | `ravelin-honeypot.service` | Runs a standalone honeypot outside the Go supervisor. |
 
 Run the honeypot under one unit only.
@@ -16,11 +16,7 @@ Fedora:
 - Vendor units: `/usr/lib/systemd/system/`
 - Local/admin overrides: `/etc/systemd/system/`
 
-Debian/Ubuntu:
-
-- `/etc/systemd/system/`
-
-Arch:
+Debian/Ubuntu and Arch:
 
 - `/etc/systemd/system/`
 
@@ -47,25 +43,38 @@ systemctl status ravelin-honeypot
 journalctl -u ravelin-honeypot -f
 ```
 
-## Supervisor-managed honeypot
+## Supervisor-managed stack
 
-`ravelin.service` starts `/opt/ravelin/bin/ravelin-daemon`. The daemon:
+`ravelin.service` performs these steps in order:
 
-- launches `/opt/ravelin/bin/ravelin-engine`;
-- launches the Python honeypot as a child when `honeypot.enabled: true` in
-  `/etc/ravelin/policy.yaml`;
+1. `RuntimeDirectory=ravelin` creates `/run/ravelin`.
+2. `ExecStartPre` runs `apply_rules.py`, which validates the policy before
+   touching the kernel, acquires the apply lock, and writes the two-chain
+   default-deny ruleset, `rules.json`, `runtime.json`, and the fingerprint.
+3. `ravelin-daemon` reads `/run/ravelin/runtime.json` and starts the engine,
+   and the honeypot and correlator when enabled.
+4. The daemon reports child state and default-deny status through
+   `GET http://127.0.0.1:9191/health`.
+
+The daemon:
+
 - restarts children with exponential backoff;
-- reports child state through `GET http://127.0.0.1:9191/health`.
+- sends `SIGHUP` to the engine when `rules.json` changes;
+- restarts only the components whose `runtime.json` section changed;
+- re-applies policy if the kernel table is missing or no longer default-deny.
 
-This is the simplest deployment: one unit, one restart policy, and the
-honeypot state is visible through the supervisor's HTTP API.
+An invalid policy fails the unit start and leaves an existing kernel table
+untouched. If the table is missing, Snorpy installs a minimal panic table
+(loopback and established/related only) before returning the error. This is
+deliberate fail-safe behavior; fix the policy before restarting on a remote
+host.
 
 ## Standalone honeypot
 
 `ravelin-honeypot.service` starts
-`/opt/ravelin/bin/ravelin-honeypot --ports 2222 --log /var/log/ravelin/honeypot.jsonl`.
-`ravelin-honeypot` is a thin wrapper script under `/opt/ravelin/bin/`; the
-P7 `install.sh` creates it. The wrapper execs
+`/opt/ravelin/bin/ravelin-honeypot --bind 0.0.0.0 --ports 2222 --log /var/log/ravelin/honeypot.jsonl`.
+`ravelin-honeypot` is a thin wrapper under `/opt/ravelin/bin/`; `install.sh`
+creates it. The wrapper execs
 `python3 /opt/ravelin/python/honeypot.py "$@"`.
 
 The standalone unit uses `DynamicUser=yes`, so systemd allocates a transient
@@ -80,16 +89,16 @@ both do not bind the same port:
 honeypot:
   enabled: false
   ports: [2222]
-  log_path: /var/log/ravelin/honeypot.jsonl
 ```
 
 The trade-off:
 
 - Supervisor-managed: integrated restart/backoff, one unit, `/health`
-  visibility, but the honeypot is a child of the root daemon.
+  visibility, and correlation, but the honeypot is a child of the root
+  daemon.
 - Standalone: separate cgroup, transient unprivileged user, independent
-  restart policy and lifecycle, but no supervisor health integration and a
-  second unit to operate.
+  restart policy, but no health integration or correlation and a second unit
+  to operate.
 
 ## Directories and permissions
 
@@ -108,18 +117,19 @@ LogsDirectory=ravelin
 ReadWritePaths=/var/log/ravelin
 ```
 
-`RuntimeDirectory=` creates `/run/ravelin` (0755) for `rules.json` and
-removes it when the unit stops. `LogsDirectory=` creates `/var/log/ravelin`
-(0755) for `honeypot.jsonl` and keeps it across restarts. Both directives
-exclude their paths from `ProtectSystem=strict`.
+`RuntimeDirectory=` creates `/run/ravelin` (0755) for the rules, runtime
+document, denylist, fingerprint, and lock, and removes it when the unit stops.
+`LogsDirectory=` creates `/var/log/ravelin` (0755) for `honeypot.jsonl`,
+`alerts.jsonl`, and `blocks.jsonl` and keeps it across restarts. Both
+directives exclude their paths from `ProtectSystem=strict`.
 
 The standalone honeypot does not manage `/run/ravelin`. It never reads the
-rules cache, and a second `RuntimeDirectory=ravelin` would delete the
-supervisor's `rules.json` when the honeypot stops.
+compiled rules, and a second `RuntimeDirectory=ravelin` would delete the
+supervisor's runtime files when the honeypot stops.
 
-If you remove those directives, create the directories yourself and make
-sure the service user can write them. `ReadWritePaths=` only grants access
-inside the sandbox; it does not create missing paths.
+If you remove those directives, create the directories yourself and make sure
+the service user can write them. `ReadWritePaths=` only grants access inside
+the sandbox; it does not create missing paths.
 
 ## Hardening
 
@@ -137,8 +147,7 @@ the required capabilities explicit.
 
 The standalone honeypot uses `DynamicUser=yes` and binds only unprivileged
 ports, so it needs no capabilities. It sets `CapabilityBoundingSet=` to the
-empty set and does not set `AmbientCapabilities=`; the honeypot therefore
-cannot use raw sockets or change firewall state.
+empty set and does not set `AmbientCapabilities=`.
 
 ## Verify
 
@@ -147,10 +156,9 @@ systemd-analyze verify systemd/ravelin.service
 systemd-analyze verify systemd/ravelin-honeypot.service
 ```
 
-On a Fedora host where `/opt/ravelin/bin/ravelin-daemon` and
-`/opt/ravelin/bin/ravelin-honeypot` are installed, both commands exit 0 with
-no output. The P7 `install.sh` installs the daemon and creates the honeypot
-wrapper.
+On a host where `/opt/ravelin/bin/ravelin-daemon`,
+`/opt/ravelin/bin/ravelin-engine`, and `/opt/ravelin/bin/ravelin-honeypot`
+are installed, both commands exit 0 with no output.
 
 ## nftables
 
@@ -163,6 +171,6 @@ sudo apt install nftables
 sudo pacman -S nftables
 ```
 
-The base `table inet ravelin` default-deny policy is the safety net when the
-C engine is down; the queue rule uses `bypass` so traffic continues through
-normal nftables evaluation.
+The `inspect` input chain at priority `-10` carries the bypass queue. The
+`input` input chain at priority `0` carries the default-deny policy and all
+allow rules. Engine death therefore fails open only at inspection.

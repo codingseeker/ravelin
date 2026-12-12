@@ -1,40 +1,59 @@
-import importlib.util
+import contextlib
+import io
 import json
 import pathlib
+import sys
 import tempfile
+import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "python"))
+
+from snorpy import denylist
+from snorpy.correlate import Correlator, CorrelatorConfig
 
 
-def load_module(name, relative_path):
-    path = ROOT / relative_path
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-ab = load_module("autoblock_under_test", "python/autoblock.py")
-
-
-class AutoblockTests(unittest.TestCase):
+class CorrelatorTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        directory = pathlib.Path(self.tmp.name)
-        self.log = directory / "honeypot.jsonl"
-        self.log.write_text("", encoding="utf-8")
-        self.out = directory / "denylist.json"
-        self.events = directory / "autoblock.jsonl"
+        self.directory = pathlib.Path(self.tmp.name)
+        self.honeypot_log = self.directory / "honeypot.jsonl"
+        self.alerts_log = self.directory / "alerts.jsonl"
+        self.honeypot_log.write_text("", encoding="utf-8")
+        self.alerts_log.write_text("", encoding="utf-8")
+        self.output = self.directory / "denylist.json"
+        self.events = self.directory / "blocks.jsonl"
+        quiet = contextlib.redirect_stderr(io.StringIO())
+        quiet.__enter__()
+        self.addCleanup(quiet.__exit__, None, None, None)
 
-    def worker(self, ttl=30, max_entries=10, dry_run=False):
-        return ab.Autoblock(str(self.log), str(self.out), ttl, max_entries,
-                            str(self.events), dry_run)
+    def config(self, **overrides):
+        values = {
+            "honeypot_log": str(self.honeypot_log),
+            "alerts_log": str(self.alerts_log),
+            "output_path": str(self.output),
+            "event_log": str(self.events),
+            "ttl": 30,
+            "max_entries": 10,
+            "allowlist": (),
+            "sources": ("honeypot", "alerts"),
+            "block_on_honeypot_tag": False,
+            "dry_run": False,
+            "apply_enabled": False,
+            "apply_interval": 5.0,
+            "policy_path": "/etc/ravelin/policy.yaml",
+        }
+        values.update(overrides)
+        return CorrelatorConfig(**values)
 
-    def append_connect(self, src_ip, event="connect"):
-        with self.log.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"event": event, "src_ip": src_ip}) + "\n")
+    def worker(self, **overrides):
+        return Correlator(self.config(**overrides))
+
+    def append(self, path, payload):
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload) + "\n")
 
     def event_lines(self):
         if not self.events.exists():
@@ -42,13 +61,10 @@ class AutoblockTests(unittest.TestCase):
         return [json.loads(line) for line in
                 self.events.read_text(encoding="utf-8").splitlines()]
 
-    def test_canonical_denylist_path(self):
-        self.assertEqual(ab.DEFAULT_OUT, "/run/ravelin/denylist.json")
-
     def test_tailing_skips_lines_present_at_startup(self):
-        self.append_connect("203.0.113.1")
+        self.append(self.honeypot_log, {"event": "connect", "src_ip": "203.0.113.1"})
         worker = self.worker()
-        worker.read_new(1000.0)
+        worker.tail(str(self.honeypot_log), "honeypot", 1000.0)
         self.assertEqual(worker.entries, {})
 
     def test_private_loopback_linklocal_ula_and_invalid_ips_skipped(self):
@@ -56,23 +72,27 @@ class AutoblockTests(unittest.TestCase):
         for src_ip in ("127.0.0.1", "10.0.0.1", "172.16.0.1",
                        "192.168.1.5", "169.254.1.1", "::1", "fc00::1",
                        "fe80::1", "not-an-ip", "1.2.3.4; rm -rf /"):
-            worker.add(src_ip, 1000.0)
+            self.assertFalse(worker.add(src_ip, "honeypot", now=1000.0))
         self.assertEqual(worker.entries, {})
         self.assertEqual(self.event_lines(), [])
 
+    def test_allowlisted_address_is_skipped(self):
+        worker = self.worker(allowlist=("198.51.100.0/24",))
+        self.assertFalse(worker.add("198.51.100.9", "honeypot", now=1000.0))
+        self.assertEqual(worker.entries, {})
+
     def test_duplicate_hit_refreshes_ttl_without_second_block_event(self):
         worker = self.worker()
-        worker.add("203.0.113.9", 1000.0)
-        worker.add("203.0.113.9", 1050.0)
-        self.assertEqual(worker.entries, {"203.0.113.9": 1080.0})
-        blocks = [event for event in self.event_lines()
-                  if event["event"] == "block"]
+        worker.add("203.0.113.9", "alert", now=1000.0)
+        worker.add("203.0.113.9", "alert", now=1050.0)
+        self.assertEqual(worker.entries["203.0.113.9"].expires, 1080.0)
+        blocks = [event for event in self.event_lines() if event["event"] == "block"]
         self.assertEqual(len(blocks), 1)
 
-    def test_max_entries_evicts_oldest_expiry(self):
+    def test_max_entries_evicts_soonest_expiry(self):
         worker = self.worker(max_entries=2)
         for src_ip in ("203.0.113.9", "198.51.100.4", "2001:db8::9"):
-            worker.add(src_ip, 1000.0)
+            worker.add(src_ip, "honeypot", now=1000.0)
         self.assertEqual(len(worker.entries), 2)
         self.assertTrue(any(
             event.get("reason") == "max_entries"
@@ -80,7 +100,7 @@ class AutoblockTests(unittest.TestCase):
 
     def test_ttl_eviction_logs_unblock_and_clears_entry(self):
         worker = self.worker(ttl=2)
-        worker.add("203.0.113.50", 3000.0)
+        worker.add("203.0.113.50", "honeypot", now=3000.0)
         worker.evict(3002.0)
         self.assertEqual(worker.entries, {})
         self.assertTrue(any(
@@ -88,75 +108,121 @@ class AutoblockTests(unittest.TestCase):
 
     def test_dry_run_logs_events_without_writing_denylist(self):
         worker = self.worker(dry_run=True)
-        self.append_connect("203.0.113.77")
-        worker.read_new(1000.0)
+        worker.add("203.0.113.77", "honeypot", now=1000.0)
         worker.write_output()
-        self.assertFalse(self.out.exists())
+        self.assertFalse(self.output.exists())
         self.assertTrue(any(event["event"] == "block"
                             for event in self.event_lines()))
 
-    def test_output_is_sorted_json(self):
+    def test_output_is_versioned_and_sorted(self):
         worker = self.worker()
-        worker.add("2001:db8::9", 1000.0)
-        worker.add("203.0.113.9", 1000.0)
-        worker.write_output()
-        doc = json.loads(self.out.read_text(encoding="utf-8"))
-        self.assertEqual(doc["ips"], ["2001:db8::9", "203.0.113.9"])
+        worker.add("2001:db8::9", "honeypot", now=1000.0)
+        worker.add("203.0.113.9", "honeypot", now=1000.0)
+        worker.write_output(now=1000.0)
+        doc = json.loads(self.output.read_text(encoding="utf-8"))
+        self.assertEqual(doc["version"], 2)
+        self.assertEqual([entry["ip"] for entry in doc["entries"]],
+                         ["2001:db8::9", "203.0.113.9"])
 
-    def test_cli_rejects_nonpositive_ttl_and_max(self):
-        self.assertEqual(ab.main(["--ttl", "0"]), 2)
-        self.assertEqual(ab.main(["--max", "0"]), 2)
+    def test_existing_denylist_is_loaded_after_restart(self):
+        first = self.worker()
+        first.add("203.0.113.90", "honeypot", now=time.time())
+        first.write_output()
+        second = self.worker()
+        self.assertIn("203.0.113.90", second.entries)
 
-    def test_write_failure_is_reported_and_retried(self):
+    def test_honeypot_connect_and_alert_block_are_correlated(self):
         worker = self.worker()
-        worker.add("203.0.113.44", 1000.0)
-        self.out.mkdir()
+        worker.tail(str(self.honeypot_log), "honeypot", 1000.0)
+        worker.tail(str(self.alerts_log), "alerts", 1000.0)
+        self.append(self.honeypot_log, {"event": "connect", "src_ip": "203.0.113.5"})
+        self.append(self.honeypot_log, {"event": "connect", "src_ip": "203.0.113.6"})
+        self.append(self.alerts_log, {
+            "event": "alert", "sid": 1000002, "src": "203.0.113.7",
+            "block": True, "ttl_seconds": 60,
+        })
+        self.append(self.alerts_log, {
+            "event": "alert", "sid": 1000001, "src": "203.0.113.8",
+            "block": False,
+        })
+        worker.tail(str(self.honeypot_log), "honeypot", 1000.0)
+        worker.tail(str(self.alerts_log), "alerts", 1000.0)
+        self.assertIn("203.0.113.5", worker.entries)
+        self.assertIn("203.0.113.6", worker.entries)
+        self.assertIn("203.0.113.7", worker.entries)
+        self.assertEqual(worker.entries["203.0.113.7"].expires, 1060.0)
+        self.assertEqual(worker.entries["203.0.113.7"].reason, "sid:1000002")
+        self.assertNotIn("203.0.113.8", worker.entries)
+
+    def test_honeypot_tag_blocks_only_when_configured(self):
+        payload = {"event": "alert", "sid": 9, "src": "203.0.113.11",
+                   "honeypot_tag": "ssh-decoy", "ttl_seconds": 90}
+        worker = self.worker()
+        worker.process_line(json.dumps(payload), "alerts", 1000.0)
+        self.assertEqual(worker.entries, {})
+        tagged = self.worker(block_on_honeypot_tag=True)
+        tagged.process_line(json.dumps(payload), "alerts", 1000.0)
+        self.assertIn("203.0.113.11", tagged.entries)
+        self.assertEqual(tagged.entries["203.0.113.11"].expires, 1090.0)
+
+    def test_tail_holds_back_incomplete_line_until_newline(self):
+        worker = self.worker()
+        worker.tail(str(self.honeypot_log), "honeypot", 1000.0)
+        with self.honeypot_log.open("a", encoding="utf-8") as handle:
+            handle.write('{"event":"connect","src_ip":"203.0.113.25"')
+        worker.tail(str(self.honeypot_log), "honeypot", 1000.0)
+        self.assertEqual(worker.entries, {})
+        with self.honeypot_log.open("a", encoding="utf-8") as handle:
+            handle.write('}\n')
+        worker.tail(str(self.honeypot_log), "honeypot", 1000.0)
+        self.assertIn("203.0.113.25", worker.entries)
+
+    def test_write_failure_is_reported(self):
+        worker = self.worker()
+        worker.add("203.0.113.44", "honeypot", now=time.time())
+        self.output.mkdir()
         self.assertFalse(worker.write_output())
-        self.assertFalse(self.out.is_file())
-        self.assertTrue(worker.dirty)
         errors = [event for event in self.event_lines()
                   if event["event"] == "write_error"]
         self.assertEqual(len(errors), 1)
-        blocks = [event for event in self.event_lines()
-                  if event["event"] == "block"]
-        self.assertEqual(len(blocks), 1)
-        self.out.rmdir()
-        self.assertTrue(worker.write_output())
-        self.assertFalse(worker.dirty)
-        doc = json.loads(self.out.read_text(encoding="utf-8"))
-        self.assertEqual(doc["ips"], ["203.0.113.44"])
-        blocks = [event for event in self.event_lines()
-                  if event["event"] == "block"]
-        self.assertEqual(len(blocks), 1)
 
-    def test_run_retries_failed_denylist_write(self):
-        worker = self.worker()
-        worker.add("203.0.113.60", ab.time.time())
-        self.out.mkdir()
-        worker.last_write = 0.0
-        original_sleep = ab.time.sleep
-        sleeps = []
 
-        def fake_sleep(seconds):
-            sleeps.append(seconds)
-            if len(sleeps) == 1:
-                self.out.rmdir()
-            if len(sleeps) >= 2:
-                worker.stop = True
+class DenylistTests(unittest.TestCase):
+    def test_legacy_ip_list_is_migrated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "denylist.json"
+            path.write_text(json.dumps({"ips": ["203.0.113.7", "bad"]}),
+                            encoding="utf-8")
+            self.assertEqual(denylist.load_ips(str(path)), ["203.0.113.7"])
 
-        ab.time.sleep = fake_sleep
-        try:
-            rc = worker.run()
-        finally:
-            ab.time.sleep = original_sleep
-        self.assertEqual(rc, 0)
-        doc = json.loads(self.out.read_text(encoding="utf-8"))
-        self.assertEqual(doc["ips"], ["203.0.113.60"])
-        blocks = [event for event in self.event_lines()
-                  if event["event"] == "block"]
-        self.assertEqual(len(blocks), 1)
-        self.assertTrue(any(event["event"] == "write_error"
-                            for event in self.event_lines()))
+    def test_expired_entries_are_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "denylist.json"
+            path.write_text(json.dumps({"version": 2, "entries": [
+                {"ip": "203.0.113.7", "expires": 1000},
+            ]}), encoding="utf-8")
+            self.assertEqual(denylist.load_ips(str(path), now=2000), [])
+
+    def test_entries_are_deduplicated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "denylist.json"
+            path.write_text(json.dumps({"version": 2, "entries": [
+                {"ip": "203.0.113.7", "expires": 3000},
+                {"ip": "203.0.113.7", "expires": 3000},
+            ]}), encoding="utf-8")
+            self.assertEqual(denylist.load_ips(str(path), now=2000),
+                             ["203.0.113.7"])
+
+    def test_limit_caps_the_ruleset_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "denylist.json"
+            path.write_text(json.dumps({"version": 2, "entries": [
+                {"ip": "203.0.113.7", "expires": 3000},
+                {"ip": "203.0.113.8", "expires": 3000},
+                {"ip": "203.0.113.9", "expires": 3000},
+            ]}), encoding="utf-8")
+            self.assertEqual(len(denylist.load_ips(str(path), now=2000,
+                                                   limit=2)), 2)
 
 
 if __name__ == "__main__":

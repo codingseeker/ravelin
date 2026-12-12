@@ -5,8 +5,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStartPre=/usr/bin/python3 /opt/ravelin/python/apply_rules.py --policy /etc/ravelin/policy.yaml
-ExecStart=/opt/ravelin/bin/ravelin-daemon --config /etc/ravelin/policy.yaml
+RuntimeDirectory=ravelin
+LogsDirectory=ravelin
+ExecStartPre=/usr/bin/python3 /opt/ravelin/python/apply_rules.py --policy /etc/ravelin/policy.yaml --runtime /run/ravelin/runtime.json
+ExecStart=/opt/ravelin/bin/ravelin-daemon --config /etc/ravelin/policy.yaml --runtime /run/ravelin/runtime.json --engine /opt/ravelin/bin/ravelin-engine --python /opt/ravelin/python/ --listen 127.0.0.1:9191
 Restart=on-failure
 RestartSec=2
 User=root
@@ -15,8 +17,6 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-RuntimeDirectory=ravelin
-LogsDirectory=ravelin
 ReadWritePaths=/run/ravelin /var/log/ravelin
 StandardOutput=journal
 StandardError=journal

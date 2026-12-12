@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 DynamicUser=yes
-ExecStart=/opt/ravelin/bin/ravelin-honeypot --ports 2222 --log /var/log/ravelin/honeypot.jsonl
+ExecStart=/opt/ravelin/bin/ravelin-honeypot --bind 0.0.0.0 --ports 2222 --log /var/log/ravelin/honeypot.jsonl
 Restart=on-failure
 RestartSec=2
 CapabilityBoundingSet=

@@ -49,13 +49,17 @@ for binary in bin/ravelin-daemon bin/ravelin-engine; do
     fi
 done
 
-run install -d -m 0755 /opt/ravelin /opt/ravelin/bin /opt/ravelin/python
+run install -d -m 0755 /opt/ravelin /opt/ravelin/bin /opt/ravelin/python /opt/ravelin/python/snorpy
 run install -d -m 0755 /etc/ravelin /run/ravelin /var/log/ravelin
 run install -m 0755 "$ROOT/bin/ravelin-daemon" /opt/ravelin/bin/ravelin-daemon
 run install -m 0755 "$ROOT/bin/ravelin-engine" /opt/ravelin/bin/ravelin-engine
 
 for module in "$ROOT"/python/*.py; do
     run install -m 0644 "$module" /opt/ravelin/python/
+done
+
+for module in "$ROOT"/python/snorpy/*.py; do
+    run install -m 0644 "$module" /opt/ravelin/python/snorpy/
 done
 
 if [[ -e /etc/ravelin/policy.yaml ]]; then
