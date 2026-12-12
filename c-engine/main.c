@@ -8,9 +8,6 @@
 #include <linux/netfilter.h>
 #include <libnetfilter_queue/libnetfilter_queue.h>
 #include <netinet/in.h>
-#include <netinet/ip.h>
-#include <netinet/ip6.h>
-#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -25,7 +22,6 @@
 
 #define RECV_BUFFER 65536
 #define POLL_TIMEOUT_MS 200
-#define MAX_IPV6_EXT 8
 #define RAVELIN_VERSION "2.0.0"
 
 struct engine_config {
@@ -109,138 +105,6 @@ static void format_addr(int family, const uint8_t *addr, char *buf,
     }
 }
 
-static void parse_transport(const uint8_t *data, size_t len,
-                            struct packet_info *out) {
-    out->payload = NULL;
-    out->payload_len = 0;
-    if (out->proto == IPPROTO_TCP) {
-        size_t header_len;
-        if (len < sizeof(struct tcphdr)) {
-            return;
-        }
-        out->sport = (uint16_t)(((uint16_t)data[0] << 8) | data[1]);
-        out->dport = (uint16_t)(((uint16_t)data[2] << 8) | data[3]);
-        header_len = (size_t)(data[12] >> 4) * 4;
-        if (header_len < sizeof(struct tcphdr) || header_len > len) {
-            return;
-        }
-        out->payload = data + header_len;
-        out->payload_len = len - header_len;
-        return;
-    }
-    if (out->proto == IPPROTO_UDP) {
-        if (len < 8) {
-            return;
-        }
-        out->sport = (uint16_t)(((uint16_t)data[0] << 8) | data[1]);
-        out->dport = (uint16_t)(((uint16_t)data[2] << 8) | data[3]);
-        out->payload = data + 8;
-        out->payload_len = len - 8;
-        return;
-    }
-    if (out->proto == IPPROTO_ICMP || out->proto == IPPROTO_ICMPV6) {
-        out->sport = 0;
-        out->dport = 0;
-        if (len > 8) {
-            out->payload = data + 8;
-            out->payload_len = len - 8;
-        }
-        return;
-    }
-    out->payload = data;
-    out->payload_len = len;
-}
-
-static bool parse_ipv4(const uint8_t *data, size_t len,
-                       struct packet_info *out) {
-    const struct iphdr *ip;
-    size_t ihl;
-    uint16_t frag;
-    if (len < sizeof(struct iphdr)) {
-        return false;
-    }
-    ip = (const struct iphdr *)data;
-    if (ip->version != 4) {
-        return false;
-    }
-    ihl = (size_t)ip->ihl * 4;
-    if (ihl < sizeof(struct iphdr) || ihl > len) {
-        return false;
-    }
-    out->family = AF_INET;
-    memcpy(out->src, &ip->saddr, 4);
-    memcpy(out->dst, &ip->daddr, 4);
-    out->proto = ip->protocol;
-    out->sport = 0;
-    out->dport = 0;
-    frag = ntohs(ip->frag_off);
-    if ((frag & 0x1fff) == 0) {
-        parse_transport(data + ihl, len - ihl, out);
-    }
-    return true;
-}
-
-static bool parse_ipv6(const uint8_t *data, size_t len,
-                       struct packet_info *out) {
-    const struct ip6_hdr *ip6;
-    uint8_t nexthdr;
-    size_t offset;
-    int hops = 0;
-    if (len < sizeof(struct ip6_hdr)) {
-        return false;
-    }
-    ip6 = (const struct ip6_hdr *)data;
-    if (((ntohl(ip6->ip6_flow) >> 28) & 0xf) != 6) {
-        return false;
-    }
-    out->family = AF_INET6;
-    memcpy(out->src, &ip6->ip6_src, 16);
-    memcpy(out->dst, &ip6->ip6_dst, 16);
-    out->sport = 0;
-    out->dport = 0;
-    nexthdr = ip6->ip6_nxt;
-    offset = sizeof(struct ip6_hdr);
-    while (hops++ < MAX_IPV6_EXT) {
-        const uint8_t *ext;
-        uint8_t next;
-        size_t extlen;
-        if (nexthdr != IPPROTO_HOPOPTS && nexthdr != IPPROTO_ROUTING &&
-            nexthdr != IPPROTO_DSTOPTS && nexthdr != IPPROTO_FRAGMENT) {
-            break;
-        }
-        if (offset + 2 > len) {
-            out->proto = nexthdr;
-            return true;
-        }
-        ext = data + offset;
-        next = ext[0];
-        if (nexthdr == IPPROTO_FRAGMENT) {
-            uint16_t frag;
-            if (offset + 8 > len) {
-                out->proto = nexthdr;
-                return true;
-            }
-            frag = (uint16_t)(((uint16_t)ext[2] << 8) | ext[3]);
-            if ((frag & 0xfff8) != 0) {
-                out->proto = next;
-                return true;
-            }
-            extlen = 8;
-        } else {
-            extlen = ((size_t)ext[1] + 1) * 8;
-        }
-        if (extlen == 0 || offset + extlen > len) {
-            out->proto = nexthdr;
-            return true;
-        }
-        offset += extlen;
-        nexthdr = next;
-    }
-    out->proto = nexthdr;
-    parse_transport(data + offset, len - offset, out);
-    return true;
-}
-
 static void emit_alert(const struct rule *rule,
                        const struct packet_info *pkt, int drop) {
     char ts[32];
@@ -302,13 +166,10 @@ static int cb(struct nfq_q_handle *qh, struct nfgenmsg *nfmsg,
     }
     id = ntohl(ph->packet_id);
     len = nfq_get_payload(nfa, &payload);
-    memset(&info, 0, sizeof(info));
     if (len > 0 && payload != NULL) {
-        if ((payload[0] >> 4) == 4) {
-            ok = parse_ipv4(payload, (size_t)len, &info);
-        } else if ((payload[0] >> 4) == 6) {
-            ok = parse_ipv6(payload, (size_t)len, &info);
-        }
+        ok = packet_parse(payload, (size_t)len, &info);
+    } else {
+        memset(&info, 0, sizeof(info));
     }
     if (!ok) {
         nfq_set_verdict(qh, id, NF_ACCEPT, 0, NULL);
@@ -327,11 +188,13 @@ static int cb(struct nfq_q_handle *qh, struct nfgenmsg *nfmsg,
 }
 
 static void on_signal(int sig) {
+    int saved_errno = errno;
     if (sig == SIGHUP) {
         g_reload = 1;
     } else {
         g_stop = 1;
     }
+    errno = saved_errno;
 }
 
 static void install_signals(void) {
@@ -434,7 +297,7 @@ static int open_queue(struct nfq_handle **out_h, struct nfq_q_handle **out_qh) {
 static void usage(const char *argv0) {
     fprintf(stderr,
             "usage: %s [--queue N] [--rules PATH] [--alerts PATH] "
-            "[--max-queue-len N]\n", argv0);
+            "[--max-queue-len N] [--features] [--version]\n", argv0);
 }
 
 static int parse_int_arg(const char *arg, int min_val, int max_val,
@@ -463,12 +326,13 @@ static int parse_args(int argc, char **argv) {
         {"rules", required_argument, NULL, 'r'},
         {"alerts", required_argument, NULL, 'a'},
         {"max-queue-len", required_argument, NULL, 'm'},
+        {"features", no_argument, NULL, 'F'},
         {"version", no_argument, NULL, 'V'},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0},
     };
     int opt;
-    while ((opt = getopt_long(argc, argv, "q:r:a:m:Vh", options, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "q:r:a:m:FVh", options, NULL)) != -1) {
         switch (opt) {
         case 'q':
             if (parse_int_arg(optarg, 0, 65535, "queue",
@@ -496,6 +360,10 @@ static int parse_args(int argc, char **argv) {
                 return -1;
             }
             break;
+        case 'F':
+            printf("{\"pcre2\":%s}\n",
+                   rules_pcre2_enabled() ? "true" : "false");
+            return 1;
         case 'V':
             printf("%s\n", RAVELIN_VERSION);
             return 1;
@@ -599,10 +467,6 @@ int main(int argc, char **argv) {
         nfq_handle_packet(h, (char *)buf, (int)n);
     }
 
-    if (g_reload) {
-        g_reload = 0;
-        do_reload();
-    }
     nfq_destroy_queue(qh);
     nfq_close(h);
     rules_free(g_rules);

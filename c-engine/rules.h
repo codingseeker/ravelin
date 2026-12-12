@@ -10,6 +10,8 @@
 #define RAVELIN_QUEUE_NUM 100
 #define RAVELIN_MAX_MSG 512
 #define RAVELIN_MAX_TAG 128
+#define RAVELIN_MAX_CONTENTS 16
+#define RAVELIN_MAX_PCRE 1024
 #define RAVELIN_THRESHOLD_SLOTS 8192
 
 enum rule_action {
@@ -42,7 +44,22 @@ struct payload_pattern {
     bool nocase;
     size_t offset;
     size_t depth;
+    bool has_distance;
+    int32_t distance;
+    bool has_within;
+    size_t within;
     bool present;
+};
+
+struct pcre_pattern {
+    bool present;
+    char *pattern;
+    bool nocase;
+    bool dotall;
+    bool multiline;
+#ifdef RAVELIN_ENABLE_PCRE2
+    void *code;
+#endif
 };
 
 struct threshold {
@@ -67,7 +84,9 @@ struct rule {
     size_t sport_count;
     struct port_range *dport;
     size_t dport_count;
-    struct payload_pattern payload;
+    struct payload_pattern *contents;
+    size_t content_count;
+    struct pcre_pattern pcre;
     struct threshold threshold;
     uint32_t ttl_seconds;
 };
@@ -99,6 +118,9 @@ struct ruleset {
     struct threshold_entry *thresholds;
     size_t threshold_count;
 };
+
+bool packet_parse(const uint8_t *data, size_t len, struct packet_info *out);
+bool rules_pcre2_enabled(void);
 
 struct ruleset *rules_load(const char *path, char *err, size_t errlen);
 void rules_free(struct ruleset *rs);

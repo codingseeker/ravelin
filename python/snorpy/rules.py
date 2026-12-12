@@ -1,6 +1,9 @@
 import glob
+import json
 import os
 import re
+import shutil
+import subprocess
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -21,15 +24,20 @@ PROTOCOLS = ("tcp", "udp", "icmp", "any")
 SID_MIN = 1
 SID_MAX = 2**31 - 1
 MAX_PAYLOAD = 4096
+MAX_CONTENTS = 16
+MAX_PCRE = 1024
 MAX_MESSAGE = 512
 MAX_TAG = 128
 MAX_SECONDS = 366 * 24 * 60 * 60
 
 RULE_KEYS = {
     "sid", "rev", "action", "msg", "proto", "src", "dst", "sport",
-    "dport", "payload", "threshold", "ttl_seconds", "tag",
+    "dport", "payload", "contents", "pcre", "threshold", "ttl_seconds", "tag",
 }
-PAYLOAD_KEYS = {"pattern", "encoding", "nocase", "offset", "depth"}
+PAYLOAD_KEYS = {
+    "pattern", "encoding", "nocase", "offset", "depth", "distance", "within",
+}
+PCRE_KEYS = {"pattern", "flags", "nocase", "dotall", "multiline"}
 THRESHOLD_KEYS = {"track", "count", "seconds"}
 
 SNORT_RULE = re.compile(
@@ -41,12 +49,86 @@ SNORT_RULE = re.compile(
 )
 
 
+def is_pcre2_available():
+    """Return True when the local ravelin-engine binary supports PCRE2."""
+    override = os.environ.get("RAVELIN_PCRE2")
+    if override == "1":
+        return True
+    if override == "0":
+        return False
+    repo_bin = os.path.abspath(os.path.join(
+        os.path.dirname(__file__), "..", "..", "bin", "ravelin-engine"))
+    candidates = [
+        "/opt/ravelin/bin/ravelin-engine",
+        repo_bin,
+        shutil.which("ravelin-engine"),
+    ]
+    for path in candidates:
+        if not path or not os.path.isfile(path) or not os.access(path, os.X_OK):
+            continue
+        try:
+            proc = subprocess.run(
+                [path, "--features"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode == 0:
+            try:
+                info = json.loads(proc.stdout)
+                if isinstance(info, dict) and isinstance(info.get("pcre2"), bool):
+                    return info["pcre2"]
+            except ValueError:
+                pass
+    try:
+        probe = subprocess.run(
+            ["pkg-config", "--exists", "libpcre2-8"],
+            capture_output=True,
+            timeout=2,
+            check=False,
+        )
+        return probe.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 @dataclass(frozen=True)
 class Payload:
     data: bytes
-    nocase: bool
-    offset: int
-    depth: int
+    nocase: bool = False
+    offset: int = 0
+    depth: int = 0
+    distance: Optional[int] = None
+    within: Optional[int] = None
+
+    def engine_dict(self):
+        return {
+            "hex": self.data.hex(),
+            "nocase": self.nocase,
+            "offset": self.offset,
+            "depth": self.depth,
+            "distance": self.distance,
+            "within": self.within,
+        }
+
+
+@dataclass(frozen=True)
+class PcrePattern:
+    pattern: str
+    nocase: bool = False
+    dotall: bool = False
+    multiline: bool = False
+
+    def engine_dict(self):
+        return {
+            "pattern": self.pattern,
+            "nocase": self.nocase,
+            "dotall": self.dotall,
+            "multiline": self.multiline,
+        }
 
 
 @dataclass(frozen=True)
@@ -67,20 +149,28 @@ class Rule:
     dst: Tuple[str, ...]
     sport: Tuple[Tuple[int, int], ...]
     dport: Tuple[Tuple[int, int], ...]
-    payload: Optional[Payload]
+    contents: Tuple[Payload, ...]
     threshold: Optional[Threshold]
     ttl_seconds: int
     tag: str
     source: str
+    pcre: Optional[PcrePattern] = None
+
+    @property
+    def payload(self) -> Optional[Payload]:
+        return self.contents[0] if self.contents else None
 
     def engine_dict(self):
         payload = None
-        if self.payload is not None:
+        if (len(self.contents) == 1
+                and self.contents[0].distance is None
+                and self.contents[0].within is None):
+            first = self.contents[0]
             payload = {
-                "hex": self.payload.data.hex(),
-                "nocase": self.payload.nocase,
-                "offset": self.payload.offset,
-                "depth": self.payload.depth,
+                "hex": first.data.hex(),
+                "nocase": first.nocase,
+                "offset": first.offset,
+                "depth": first.depth,
             }
         threshold = None
         if self.threshold is not None:
@@ -100,6 +190,8 @@ class Rule:
             "sport": [list(item) for item in self.sport],
             "dport": [list(item) for item in self.dport],
             "payload": payload,
+            "contents": [item.engine_dict() for item in self.contents],
+            "pcre": self.pcre.engine_dict() if self.pcre is not None else None,
             "threshold": threshold,
             "ttl_seconds": self.ttl_seconds,
             "tag": self.tag,
@@ -157,7 +249,7 @@ def _ports(value, context):
     return tuple(parse_port_spec(value, context))
 
 
-def _payload_from_mapping(value, context):
+def _payload_from_mapping(value, context, allow_relative=False):
     require_mapping(value, context)
     reject_unknown(value, PAYLOAD_KEYS, context)
     if "pattern" not in value:
@@ -186,15 +278,146 @@ def _payload_from_mapping(value, context):
     depth = require_int(value.get("depth", 0), f"{context}.depth", 0, 65535)
     if depth and depth < len(data):
         raise ValidationError(f"{context}.depth must be >= pattern length")
-    return Payload(data=data, nocase=nocase, offset=offset, depth=depth)
+    distance = value.get("distance")
+    if distance is not None:
+        if not allow_relative:
+            raise ValidationError(
+                f"{context}.distance requires a prior content clause")
+        require_int(distance, f"{context}.distance", -65535, 65535)
+    within = value.get("within")
+    if within is not None:
+        if not allow_relative:
+            raise ValidationError(
+                f"{context}.within requires a prior content clause")
+        require_int(within, f"{context}.within", 1, 65535)
+        if within < len(data):
+            raise ValidationError(f"{context}.within must be >= pattern length")
+    if (offset > 0 or depth > 0) and (distance is not None or within is not None):
+        raise ValidationError(
+            f"{context} cannot mix offset/depth with distance/within")
+    return Payload(
+        data=data, nocase=nocase, offset=offset, depth=depth,
+        distance=distance, within=within,
+    )
 
 
-def _payload_from_value(value, context):
+def _payload_from_value(value, context, allow_relative=False):
     if value is None:
         return None
     if isinstance(value, str):
-        return _payload_from_mapping({"pattern": value}, context)
-    return _payload_from_mapping(value, context)
+        return _payload_from_mapping(
+            {"pattern": value}, context, allow_relative=allow_relative)
+    return _payload_from_mapping(value, context, allow_relative=allow_relative)
+
+
+def _contents_from_doc(doc, source):
+    has_payload = doc.get("payload") is not None
+    has_contents = doc.get("contents") is not None
+    if has_payload and has_contents:
+        raise ValidationError(
+            f"{source} cannot specify both payload and contents")
+    if has_contents:
+        items = require_list(doc["contents"], f"{source}.contents")
+        if len(items) > MAX_CONTENTS:
+            raise ValidationError(
+                f"{source}.contents must have at most {MAX_CONTENTS} items")
+        result = []
+        for index, item in enumerate(items):
+            if item is None:
+                raise ValidationError(
+                    f"{source}.contents[{index}] must not be null")
+            result.append(_payload_from_value(
+                item, f"{source}.contents[{index}]", allow_relative=index > 0))
+        return tuple(result)
+    if has_payload:
+        return (_payload_from_value(doc["payload"], f"{source}.payload"),)
+    return ()
+
+
+def _parse_pcre_flags(flags_str, context):
+    nocase = False
+    dotall = False
+    multiline = False
+    for ch in flags_str:
+        if ch == "i":
+            nocase = True
+        elif ch == "s":
+            dotall = True
+        elif ch == "m":
+            multiline = True
+        else:
+            raise ValidationError(f"{context} has unsupported pcre flag: {ch}")
+    return nocase, dotall, multiline
+
+
+def _parse_pcre_literal(text, context):
+    if not text.startswith("/") or len(text) < 2:
+        raise ValidationError(f"{context} must use /pattern/flags syntax")
+    escaped = False
+    end = -1
+    for idx in range(1, len(text)):
+        ch = text[idx]
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == "/":
+            end = idx
+            break
+    if end < 1:
+        raise ValidationError(f"{context} must be terminated with '/'")
+    pattern = text[1:end]
+    flags = text[end + 1:]
+    if not pattern:
+        raise ValidationError(f"{context} pattern must not be empty")
+    if len(pattern.encode("utf-8")) > MAX_PCRE:
+        raise ValidationError(
+            f"{context} pattern must be at most {MAX_PCRE} bytes")
+    nocase, dotall, multiline = _parse_pcre_flags(flags, context)
+    return PcrePattern(
+        pattern=pattern, nocase=nocase, dotall=dotall, multiline=multiline)
+
+
+def _pcre_from_value(value, context, pcre2_enabled):
+    if value is None:
+        return None
+    enabled = is_pcre2_available() if pcre2_enabled is None else pcre2_enabled
+    if not enabled:
+        raise ValidationError(
+            f"{context}: pcre matching is disabled because ravelin-engine "
+            "was built without PCRE2 support")
+    if isinstance(value, str):
+        if value.startswith("/"):
+            return _parse_pcre_literal(value, context)
+        if not value or len(value.encode("utf-8")) > MAX_PCRE:
+            raise ValidationError(
+                f"{context} pattern must be 1..{MAX_PCRE} bytes")
+        return PcrePattern(pattern=value)
+    require_mapping(value, context)
+    reject_unknown(value, PCRE_KEYS, context)
+    pattern = value.get("pattern")
+    if not isinstance(pattern, str) or not pattern:
+        raise ValidationError(f"{context}.pattern must be a non-empty string")
+    if len(pattern.encode("utf-8")) > MAX_PCRE:
+        raise ValidationError(
+            f"{context}.pattern must be at most {MAX_PCRE} bytes")
+    nocase = require_bool(value.get("nocase", False), f"{context}.nocase")
+    dotall = require_bool(value.get("dotall", False), f"{context}.dotall")
+    multiline = require_bool(
+        value.get("multiline", False), f"{context}.multiline")
+    flags = value.get("flags")
+    if flags is not None:
+        if not isinstance(flags, str):
+            raise ValidationError(f"{context}.flags must be a string")
+        f_nocase, f_dotall, f_multiline = _parse_pcre_flags(
+            flags, f"{context}.flags")
+        nocase = nocase or f_nocase
+        dotall = dotall or f_dotall
+        multiline = multiline or f_multiline
+    return PcrePattern(
+        pattern=pattern, nocase=nocase, dotall=dotall, multiline=multiline)
 
 
 def _threshold_from_value(value, context):
@@ -213,7 +436,7 @@ def _threshold_from_value(value, context):
     return Threshold(track=track, count=count, seconds=seconds)
 
 
-def parse_structured_rule(doc, source="<policy>"):
+def parse_structured_rule(doc, source="<policy>", pcre2_enabled=None):
     require_mapping(doc, source)
     reject_unknown(doc, RULE_KEYS, source)
     if "sid" not in doc:
@@ -227,7 +450,8 @@ def parse_structured_rule(doc, source="<policy>"):
     dst = _addresses(doc.get("dst", "any"), f"{source}.dst")
     sport = _ports(doc.get("sport", "any"), f"{source}.sport")
     dport = _ports(doc.get("dport", "any"), f"{source}.dport")
-    payload = _payload_from_value(doc.get("payload"), f"{source}.payload")
+    contents = _contents_from_doc(doc, source)
+    pcre = _pcre_from_value(doc.get("pcre"), f"{source}.pcre", pcre2_enabled)
     threshold = _threshold_from_value(
         doc.get("threshold"), f"{source}.threshold")
     ttl = require_int(
@@ -237,8 +461,8 @@ def parse_structured_rule(doc, source="<policy>"):
     return Rule(
         sid=sid, rev=rev, action=action, msg=msg, proto=proto,
         src=src, dst=dst, sport=sport, dport=dport,
-        payload=payload, threshold=threshold, ttl_seconds=ttl,
-        tag=tag, source=source,
+        contents=contents, threshold=threshold, ttl_seconds=ttl,
+        tag=tag, source=source, pcre=pcre,
     )
 
 
@@ -375,7 +599,7 @@ def _parse_snort_threshold(value, context):
     }
 
 
-def parse_snort_rule(line, source):
+def parse_snort_rule(line, source, pcre2_enabled=None):
     match = SNORT_RULE.match(line)
     if not match:
         raise ValidationError(f"{source}: unsupported Snort rule syntax")
@@ -389,31 +613,70 @@ def parse_snort_rule(line, source):
     sid = None
     rev = 1
     msg = ""
-    payload = None
-    payload_data = None
-    nocase = False
-    offset = 0
-    depth = 0
+    clauses = []
+    pcre = None
     threshold = None
     ttl = 3600
     tag = ""
-    seen_options = set()
+    seen_rule_options = set()
+    content_modifiers = {"nocase", "offset", "depth", "distance", "within"}
 
     for option in _split_options(match.group("options"), source):
         if option == "nocase":
-            if "nocase" in seen_options:
-                raise ValidationError(f"{source}: duplicate option: nocase")
-            seen_options.add("nocase")
-            nocase = True
+            if not clauses:
+                raise ValidationError(
+                    f"{source}: nocase requires a preceding content option")
+            if "nocase" in clauses[-1]["seen"]:
+                raise ValidationError(
+                    f"{source}: duplicate option on content: nocase")
+            clauses[-1]["seen"].add("nocase")
+            clauses[-1]["nocase"] = True
             continue
         key, separator, raw = option.partition(":")
         key = key.strip()
         if not separator:
             raise ValidationError(f"{source}: unknown option: {option}")
-        if key in seen_options:
-            raise ValidationError(f"{source}: duplicate option: {key}")
-        seen_options.add(key)
         raw = raw.strip()
+        if key == "content":
+            if raw.startswith("!"):
+                raise ValidationError(f"{source}: negated content is not supported")
+            body = _strip_quotes(raw, f"{source}.content")
+            data = _decode_content(body, f"{source}.content")
+            if len(clauses) >= MAX_CONTENTS:
+                raise ValidationError(
+                    f"{source}: at most {MAX_CONTENTS} content clauses supported")
+            clauses.append({
+                "data": data,
+                "nocase": False,
+                "offset": 0,
+                "depth": 0,
+                "distance": None,
+                "within": None,
+                "seen": set(),
+            })
+            continue
+        if key in content_modifiers:
+            if not clauses:
+                raise ValidationError(
+                    f"{source}: {key} requires a preceding content option")
+            current = clauses[-1]
+            if key in current["seen"]:
+                raise ValidationError(
+                    f"{source}: duplicate option on content: {key}")
+            current["seen"].add(key)
+            try:
+                val = int(raw)
+            except ValueError as exc:
+                raise ValidationError(
+                    f"{source}: {key} must be an integer") from exc
+            if key in ("distance", "within") and len(clauses) == 1:
+                raise ValidationError(
+                    f"{source}: {key} requires a prior content clause")
+            current[key] = val
+            continue
+        if key in seen_rule_options:
+            raise ValidationError(f"{source}: duplicate option: {key}")
+        seen_rule_options.add(key)
         if key == "sid":
             try:
                 sid = int(raw)
@@ -426,21 +689,9 @@ def parse_snort_rule(line, source):
                 raise ValidationError(f"{source}: rev must be an integer") from exc
         elif key == "msg":
             msg = _strip_quotes(raw, f"{source}.msg")
-        elif key == "content":
-            if raw.startswith("!"):
-                raise ValidationError(f"{source}: negated content is not supported")
-            body = _strip_quotes(raw, f"{source}.content")
-            payload_data = _decode_content(body, f"{source}.content")
-        elif key == "offset":
-            try:
-                offset = int(raw)
-            except ValueError as exc:
-                raise ValidationError(f"{source}: offset must be an integer") from exc
-        elif key == "depth":
-            try:
-                depth = int(raw)
-            except ValueError as exc:
-                raise ValidationError(f"{source}: depth must be an integer") from exc
+        elif key == "pcre":
+            body = _strip_quotes(raw, f"{source}.pcre")
+            pcre = _pcre_from_value(body, f"{source}.pcre", pcre2_enabled)
         elif key == "threshold":
             threshold = _parse_snort_threshold(raw, f"{source}.threshold")
         elif key == "ttl":
@@ -461,27 +712,51 @@ def parse_snort_rule(line, source):
     _validate_tag(tag, f"{source}.tag")
     if threshold is not None:
         threshold = _threshold_from_value(threshold, f"{source}.threshold")
-    if payload_data is not None:
+    built_contents = []
+    for index, clause in enumerate(clauses):
+        data = clause["data"]
+        offset = clause["offset"]
+        depth = clause["depth"]
+        distance = clause["distance"]
+        within = clause["within"]
         if offset < 0 or offset > 65535:
             raise ValidationError(f"{source}: offset must be between 0 and 65535")
         if depth < 0 or depth > 65535:
             raise ValidationError(f"{source}: depth must be between 0 and 65535")
-        if depth and depth < len(payload_data):
+        if depth and depth < len(data):
             raise ValidationError(f"{source}: depth must be >= content length")
-        payload = Payload(payload_data, nocase, offset, depth)
-    elif nocase or offset or depth:
-        raise ValidationError(f"{source}: payload options require content")
+        if distance is not None and (distance < -65535 or distance > 65535):
+            raise ValidationError(
+                f"{source}: distance must be between -65535 and 65535")
+        if within is not None:
+            if within < 1 or within > 65535:
+                raise ValidationError(
+                    f"{source}: within must be between 1 and 65535")
+            if within < len(data):
+                raise ValidationError(
+                    f"{source}: within must be >= content length")
+        if (offset > 0 or depth > 0) and (distance is not None or within is not None):
+            raise ValidationError(
+                f"{source}: content[{index}] cannot mix offset/depth with distance/within")
+        built_contents.append(Payload(
+            data=data,
+            nocase=clause["nocase"],
+            offset=offset,
+            depth=depth,
+            distance=distance,
+            within=within,
+        ))
     require_int(ttl, f"{source}.ttl_seconds", 1, MAX_SECONDS)
 
     return Rule(
         sid=sid, rev=rev, action=action, msg=msg, proto=proto,
         src=src, dst=dst, sport=sport, dport=dport,
-        payload=payload, threshold=threshold, ttl_seconds=ttl,
-        tag=tag, source=source,
+        contents=tuple(built_contents), threshold=threshold, ttl_seconds=ttl,
+        tag=tag, source=source, pcre=pcre,
     )
 
 
-def parse_rule_file(path):
+def parse_rule_file(path, pcre2_enabled=None):
     try:
         with open(path, "r", encoding="utf-8") as handle:
             raw_lines = handle.readlines()
@@ -506,7 +781,7 @@ def parse_rule_file(path):
         if not text or text.startswith("#"):
             continue
         source = f"{path}:{pending_line}"
-        rules.append(parse_snort_rule(text, source))
+        rules.append(parse_snort_rule(text, source, pcre2_enabled=pcre2_enabled))
     if pending.strip():
         raise ValidationError(f"{path}:{pending_line}: unterminated rule")
     return rules
@@ -527,12 +802,13 @@ def resolve_rule_files(patterns, base_dir):
     return result
 
 
-def load_rules(rule_docs, rule_files, base_dir):
+def load_rules(rule_docs, rule_files, base_dir, pcre2_enabled=None):
     rules = []
     for index, doc in enumerate(require_list(rule_docs, "rules")):
-        rules.append(parse_structured_rule(doc, f"rules[{index}]"))
+        rules.append(parse_structured_rule(
+            doc, f"rules[{index}]", pcre2_enabled=pcre2_enabled))
     for path in resolve_rule_files(rule_files, base_dir):
-        rules.extend(parse_rule_file(path))
+        rules.extend(parse_rule_file(path, pcre2_enabled=pcre2_enabled))
     seen = {}
     for rule in rules:
         if rule.sid in seen:

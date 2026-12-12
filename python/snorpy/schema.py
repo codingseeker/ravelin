@@ -423,7 +423,7 @@ def _validate_autoblock(doc):
     )
 
 
-def validate_policy_doc(doc, source="<policy>"):
+def validate_policy_doc(doc, source="<policy>", pcre2_enabled=None):
     require_mapping(doc, "policy")
     version = doc.get("version")
     if version == 1:
@@ -449,7 +449,7 @@ def validate_policy_doc(doc, source="<policy>"):
     base_dir = os.path.dirname(os.path.abspath(source)) if source != "<policy>" else os.getcwd()
     rules = load_rules(
         doc.get("rules", []), require_list(doc.get("rule_files", []), "rule_files"),
-        base_dir)
+        base_dir, pcre2_enabled=pcre2_enabled)
     return Policy(
         default_policy=default_policy,
         allow_inbound_tcp=tcp,

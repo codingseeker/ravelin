@@ -9,7 +9,12 @@ sys.path.insert(0, str(ROOT / "python"))
 
 from snorpy import nft
 from snorpy.errors import ValidationError
-from snorpy.rules import compile_rules, load_rules, parse_rule_file
+from snorpy.rules import (
+    compile_rules,
+    load_rules,
+    parse_rule_file,
+    parse_snort_rule,
+)
 from snorpy.schema import validate_policy_doc
 
 BASE = {
@@ -381,6 +386,104 @@ class RuleParsingTests(unittest.TestCase):
                 "action": "alert",
                 "msg": "\u2014" * 200,
             }])
+
+    def test_structured_multi_content_with_distance_and_within(self):
+        parsed = policy(rules=[{
+            "sid": 1000010,
+            "action": "drop",
+            "proto": "tcp",
+            "dport": 80,
+            "contents": [
+                {"pattern": "GET ", "depth": 8},
+                {"pattern": "admin", "nocase": True, "distance": 0, "within": 16},
+            ],
+        }])
+        compiled = compile_rules(parsed.rules)[0]
+        self.assertIsNone(compiled["payload"])
+        self.assertEqual(len(compiled["contents"]), 2)
+        self.assertEqual(compiled["contents"][0]["hex"], b"GET ".hex())
+        self.assertEqual(compiled["contents"][1]["distance"], 0)
+        self.assertEqual(compiled["contents"][1]["within"], 16)
+        self.assertTrue(compiled["contents"][1]["nocase"])
+
+        with self.assertRaises(ValidationError):
+            policy(rules=[{
+                "sid": 1000011,
+                "action": "drop",
+                "contents": [{"pattern": "GET ", "distance": 1}],
+            }])
+        with self.assertRaises(ValidationError):
+            policy(rules=[{
+                "sid": 1000012,
+                "action": "drop",
+                "payload": "GET ",
+                "contents": [{"pattern": "admin"}],
+            }])
+        with self.assertRaises(ValidationError):
+            policy(rules=[{
+                "sid": 1000013,
+                "action": "drop",
+                "contents": [
+                    {"pattern": "GET "},
+                    {"pattern": "admin", "offset": 1, "within": 10},
+                ],
+            }])
+
+    def test_snort_file_parses_multi_content_distance_within(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "multi.rules"
+            path.write_text(
+                'drop tcp any any -> any 80 (sid:2000020; msg:"HTTP admin"; '
+                'content:"GET "; depth:8; content:"admin"; nocase; distance:0; within:20;)\n',
+                encoding="utf-8")
+            rules = parse_rule_file(path)
+            self.assertEqual(len(rules[0].contents), 2)
+            self.assertEqual(rules[0].contents[0].data, b"GET ")
+            self.assertEqual(rules[0].contents[0].depth, 8)
+            self.assertEqual(rules[0].contents[1].data, b"admin")
+            self.assertTrue(rules[0].contents[1].nocase)
+            self.assertEqual(rules[0].contents[1].distance, 0)
+            self.assertEqual(rules[0].contents[1].within, 20)
+
+        with self.assertRaises(ValidationError):
+            parse_snort_rule(
+                'alert tcp any any -> any 80 (sid:2000021; nocase; content:"GET ";)',
+                "test:1")
+        with self.assertRaises(ValidationError):
+            parse_snort_rule(
+                'alert tcp any any -> any 80 (sid:2000022; content:"GET "; distance:1;)',
+                "test:1")
+
+    def test_pcre_rejected_when_disabled_and_compiled_when_enabled(self):
+        doc = json.loads(json.dumps(BASE))
+        doc["rules"] = [{
+            "sid": 1000030,
+            "action": "drop",
+            "proto": "tcp",
+            "dport": 80,
+            "pcre": "/^GET\\s+\\/admin/i",
+        }]
+        with self.assertRaises(ValidationError) as ctx:
+            validate_policy_doc(doc, pcre2_enabled=False)
+        self.assertIn("PCRE2", str(ctx.exception))
+
+        parsed = validate_policy_doc(doc, pcre2_enabled=True)
+        compiled = compile_rules(parsed.rules)[0]
+        self.assertEqual(compiled["pcre"]["pattern"], "^GET\\s+\\/admin")
+        self.assertTrue(compiled["pcre"]["nocase"])
+        self.assertFalse(compiled["pcre"]["dotall"])
+
+        snort_rule = parse_snort_rule(
+            'drop tcp any any -> any 80 (sid:2000030; pcre:"/admin/ism";)',
+            "test:1", pcre2_enabled=True)
+        self.assertTrue(snort_rule.pcre.nocase)
+        self.assertTrue(snort_rule.pcre.dotall)
+        self.assertTrue(snort_rule.pcre.multiline)
+
+        with self.assertRaises(ValidationError):
+            parse_snort_rule(
+                'drop tcp any any -> any 80 (sid:2000031; pcre:"/admin/z";)',
+                "test:1", pcre2_enabled=True)
 
 
 if __name__ == "__main__":

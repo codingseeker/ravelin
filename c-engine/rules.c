@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -13,9 +14,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef RAVELIN_ENABLE_PCRE2
+#define PCRE2_CODE_UNIT_WIDTH 8
+#include <pcre2.h>
+#endif
+
 #define MAX_RULES_FILE (8 * 1024 * 1024)
 #define INITIAL_TOKENS 256
 #define MAX_TOKENS (1024 * 1024)
+#define MAX_IPV6_EXT 8
+
+bool rules_pcre2_enabled(void) {
+#ifdef RAVELIN_ENABLE_PCRE2
+    return true;
+#else
+    return false;
+#endif
+}
 
 struct jdoc {
     const char *js;
@@ -152,6 +167,33 @@ static bool tok_to_u32(const char *js, const jsmntok_t *tok, uint32_t *out) {
         return false;
     }
     *out = (uint32_t)value;
+    return true;
+}
+
+static bool tok_to_i32(const char *js, const jsmntok_t *tok, int32_t *out) {
+    char buf[24];
+    size_t len;
+    char *end = NULL;
+    long long value;
+    if (tok->type != JSMN_PRIMITIVE) {
+        return false;
+    }
+    len = (size_t)(tok->end - tok->start);
+    if (len == 0 || len >= sizeof(buf)) {
+        return false;
+    }
+    memcpy(buf, js + tok->start, len);
+    buf[len] = '\0';
+    if (buf[0] != '-' && (buf[0] < '0' || buf[0] > '9')) {
+        return false;
+    }
+    errno = 0;
+    value = strtoll(buf, &end, 10);
+    if (errno != 0 || end == buf || *end != '\0' ||
+        value < INT32_MIN || value > INT32_MAX) {
+        return false;
+    }
+    *out = (int32_t)value;
     return true;
 }
 
@@ -453,13 +495,27 @@ static void free_rule_fields(struct rule *rule) {
     free(rule->dst);
     free(rule->sport);
     free(rule->dport);
-    free(rule->payload.bytes);
+    if (rule->contents != NULL) {
+        for (size_t i = 0; i < rule->content_count; i++) {
+            free(rule->contents[i].bytes);
+        }
+        free(rule->contents);
+    }
+    free(rule->pcre.pattern);
+#ifdef RAVELIN_ENABLE_PCRE2
+    if (rule->pcre.code != NULL) {
+        pcre2_code_free((pcre2_code *)rule->pcre.code);
+        rule->pcre.code = NULL;
+    }
+#endif
     rule->src = NULL;
     rule->dst = NULL;
     rule->sport = NULL;
     rule->dport = NULL;
-    rule->payload.bytes = NULL;
-    rule->payload.present = false;
+    rule->contents = NULL;
+    rule->content_count = 0;
+    rule->pcre.pattern = NULL;
+    rule->pcre.present = false;
 }
 
 static int parse_cidr_array(const struct jdoc *doc, int arr_idx,
@@ -553,42 +609,42 @@ static int parse_port_ranges(const struct jdoc *doc, int arr_idx,
     return 0;
 }
 
-static int parse_payload(const struct jdoc *doc, int rule_idx,
-                         struct payload_pattern *out, char *err,
-                         size_t errlen) {
-    int payload_idx;
+static int parse_content_obj(const struct jdoc *doc, int obj_idx,
+                             bool allow_relative, struct payload_pattern *out,
+                             char *err, size_t errlen) {
     int hex_idx;
     char hex[2 * 4096 + 1];
     size_t hex_len;
     size_t bytes_len;
     uint32_t value;
+    int32_t signed_value;
     int offset_idx;
     int depth_idx;
+    int distance_idx;
+    int within_idx;
     int nocase_idx;
     bool nocase = false;
+    bool has_abs = false;
+    bool has_rel = false;
     memset(out, 0, sizeof(*out));
-    payload_idx = obj_get(doc, rule_idx, "payload");
-    if (payload_idx < 0 || tok_is_null(doc->js, &doc->tokens[payload_idx])) {
-        return 0;
-    }
-    if (doc->tokens[payload_idx].type != JSMN_OBJECT) {
-        snprintf(err, errlen, "payload must be an object");
+    if (doc->tokens[obj_idx].type != JSMN_OBJECT) {
+        snprintf(err, errlen, "content clause must be an object");
         return -1;
     }
-    hex_idx = obj_get(doc, payload_idx, "hex");
+    hex_idx = obj_get(doc, obj_idx, "hex");
     if (hex_idx < 0 ||
         !tok_to_json_string(doc->js, &doc->tokens[hex_idx], hex, sizeof(hex))) {
-        snprintf(err, errlen, "payload.hex must be a string");
+        snprintf(err, errlen, "content.hex must be a string");
         return -1;
     }
     hex_len = strlen(hex);
     if (hex_len == 0 || hex_len % 2 != 0) {
-        snprintf(err, errlen, "payload.hex must have even length");
+        snprintf(err, errlen, "content.hex must have even length");
         return -1;
     }
     bytes_len = hex_len / 2;
     if (bytes_len > 4096) {
-        snprintf(err, errlen, "payload pattern is too long");
+        snprintf(err, errlen, "content pattern is too long");
         return -1;
     }
     out->bytes = malloc(bytes_len);
@@ -600,47 +656,242 @@ static int parse_payload(const struct jdoc *doc, int rule_idx,
         int high = hex_digit(hex[i * 2]);
         int low = hex_digit(hex[i * 2 + 1]);
         if (high < 0 || low < 0) {
-            snprintf(err, errlen, "payload.hex is invalid");
-            free(out->bytes);
-            out->bytes = NULL;
-            return -1;
+            snprintf(err, errlen, "content.hex is invalid");
+            goto fail;
         }
         out->bytes[i] = (uint8_t)((high << 4) | low);
     }
     out->len = bytes_len;
-    nocase_idx = obj_get(doc, payload_idx, "nocase");
+    nocase_idx = obj_get(doc, obj_idx, "nocase");
     if (nocase_idx >= 0 &&
         !tok_is_bool(doc->js, &doc->tokens[nocase_idx], &nocase)) {
-        snprintf(err, errlen, "payload.nocase must be a boolean");
-        free(out->bytes);
-        out->bytes = NULL;
-        return -1;
+        snprintf(err, errlen, "content.nocase must be a boolean");
+        goto fail;
     }
     out->nocase = nocase;
-    offset_idx = obj_get(doc, payload_idx, "offset");
-    if (offset_idx >= 0) {
+    offset_idx = obj_get(doc, obj_idx, "offset");
+    if (offset_idx >= 0 && !tok_is_null(doc->js, &doc->tokens[offset_idx])) {
         if (!tok_to_u32(doc->js, &doc->tokens[offset_idx], &value) ||
             value > 65535) {
-            snprintf(err, errlen, "payload.offset is invalid");
-            free(out->bytes);
-            out->bytes = NULL;
-            return -1;
+            snprintf(err, errlen, "content.offset is invalid");
+            goto fail;
         }
         out->offset = value;
+        if (value > 0) {
+            has_abs = true;
+        }
     }
-    depth_idx = obj_get(doc, payload_idx, "depth");
-    if (depth_idx >= 0) {
+    depth_idx = obj_get(doc, obj_idx, "depth");
+    if (depth_idx >= 0 && !tok_is_null(doc->js, &doc->tokens[depth_idx])) {
         if (!tok_to_u32(doc->js, &doc->tokens[depth_idx], &value) ||
             value > 65535) {
-            snprintf(err, errlen, "payload.depth is invalid");
-            free(out->bytes);
-            out->bytes = NULL;
-            return -1;
+            snprintf(err, errlen, "content.depth is invalid");
+            goto fail;
+        }
+        if (value > 0 && value < out->len) {
+            snprintf(err, errlen, "content.depth must be >= pattern length");
+            goto fail;
         }
         out->depth = value;
+        if (value > 0) {
+            has_abs = true;
+        }
+    }
+    distance_idx = obj_get(doc, obj_idx, "distance");
+    if (distance_idx >= 0 && !tok_is_null(doc->js, &doc->tokens[distance_idx])) {
+        if (!allow_relative) {
+            snprintf(err, errlen, "content.distance requires a prior content clause");
+            goto fail;
+        }
+        if (!tok_to_i32(doc->js, &doc->tokens[distance_idx], &signed_value) ||
+            signed_value < -65535 || signed_value > 65535) {
+            snprintf(err, errlen, "content.distance is invalid");
+            goto fail;
+        }
+        out->has_distance = true;
+        out->distance = signed_value;
+        has_rel = true;
+    }
+    within_idx = obj_get(doc, obj_idx, "within");
+    if (within_idx >= 0 && !tok_is_null(doc->js, &doc->tokens[within_idx])) {
+        if (!allow_relative) {
+            snprintf(err, errlen, "content.within requires a prior content clause");
+            goto fail;
+        }
+        if (!tok_to_u32(doc->js, &doc->tokens[within_idx], &value) ||
+            value == 0 || value > 65535 || value < out->len) {
+            snprintf(err, errlen, "content.within is invalid");
+            goto fail;
+        }
+        out->has_within = true;
+        out->within = value;
+        has_rel = true;
+    }
+    if (has_abs && has_rel) {
+        snprintf(err, errlen,
+                 "content cannot mix offset/depth with distance/within");
+        goto fail;
     }
     out->present = true;
     return 0;
+fail:
+    free(out->bytes);
+    out->bytes = NULL;
+    return -1;
+}
+
+static int parse_contents(const struct jdoc *doc, int rule_idx,
+                          struct payload_pattern **out, size_t *out_count,
+                          char *err, size_t errlen) {
+    int contents_idx;
+    int payload_idx;
+    bool has_contents;
+    bool has_payload;
+    *out = NULL;
+    *out_count = 0;
+
+    contents_idx = obj_get(doc, rule_idx, "contents");
+    payload_idx = obj_get(doc, rule_idx, "payload");
+    has_contents = contents_idx >= 0 &&
+                   !tok_is_null(doc->js, &doc->tokens[contents_idx]);
+    has_payload = payload_idx >= 0 &&
+                  !tok_is_null(doc->js, &doc->tokens[payload_idx]);
+
+    if (has_contents && has_payload) {
+        snprintf(err, errlen, "rule cannot define both payload and contents");
+        return -1;
+    }
+
+    if (has_contents) {
+        size_t count;
+        int idx;
+        struct payload_pattern *items;
+        if (doc->tokens[contents_idx].type != JSMN_ARRAY) {
+            snprintf(err, errlen, "contents must be an array");
+            return -1;
+        }
+        count = (size_t)doc->tokens[contents_idx].size;
+        if (count == 0) {
+            return 0;
+        }
+        if (count > RAVELIN_MAX_CONTENTS) {
+            snprintf(err, errlen, "too many content clauses");
+            return -1;
+        }
+        items = calloc(count, sizeof(*items));
+        if (items == NULL) {
+            snprintf(err, errlen, "out of memory");
+            return -1;
+        }
+        idx = contents_idx + 1;
+        for (size_t i = 0; i < count; i++) {
+            if (idx < 0 || idx >= doc->count ||
+                parse_content_obj(doc, idx, i > 0, &items[i], err, errlen) != 0) {
+                for (size_t j = 0; j < count; j++) {
+                    free(items[j].bytes);
+                }
+                free(items);
+                return -1;
+            }
+            idx += tok_skip(doc, idx);
+        }
+        *out = items;
+        *out_count = count;
+        return 0;
+    }
+
+    if (has_payload) {
+        struct payload_pattern *single = calloc(1, sizeof(*single));
+        if (single == NULL) {
+            snprintf(err, errlen, "out of memory");
+            return -1;
+        }
+        if (parse_content_obj(doc, payload_idx, false, single, err, errlen) != 0) {
+            free(single);
+            return -1;
+        }
+        *out = single;
+        *out_count = 1;
+    }
+    return 0;
+}
+
+static int parse_pcre(const struct jdoc *doc, int rule_idx,
+                      struct pcre_pattern *out, char *err, size_t errlen) {
+    int pcre_idx;
+    int pat_idx;
+    int flag_idx;
+    char buf[RAVELIN_MAX_PCRE + 1];
+    memset(out, 0, sizeof(*out));
+    pcre_idx = obj_get(doc, rule_idx, "pcre");
+    if (pcre_idx < 0 || tok_is_null(doc->js, &doc->tokens[pcre_idx])) {
+        return 0;
+    }
+#ifndef RAVELIN_ENABLE_PCRE2
+    (void)pat_idx;
+    (void)flag_idx;
+    (void)buf;
+    snprintf(err, errlen, "pcre matching is disabled (built without PCRE2)");
+    return -1;
+#else
+    if (doc->tokens[pcre_idx].type != JSMN_OBJECT) {
+        snprintf(err, errlen, "pcre must be an object");
+        return -1;
+    }
+    pat_idx = obj_get(doc, pcre_idx, "pattern");
+    if (pat_idx < 0 ||
+        !tok_to_json_string(doc->js, &doc->tokens[pat_idx], buf, sizeof(buf)) ||
+        buf[0] == '\0') {
+        snprintf(err, errlen, "pcre.pattern must be a non-empty string");
+        return -1;
+    }
+    flag_idx = obj_get(doc, pcre_idx, "nocase");
+    if (flag_idx >= 0 &&
+        !tok_is_bool(doc->js, &doc->tokens[flag_idx], &out->nocase)) {
+        snprintf(err, errlen, "pcre.nocase must be a boolean");
+        return -1;
+    }
+    flag_idx = obj_get(doc, pcre_idx, "dotall");
+    if (flag_idx >= 0 &&
+        !tok_is_bool(doc->js, &doc->tokens[flag_idx], &out->dotall)) {
+        snprintf(err, errlen, "pcre.dotall must be a boolean");
+        return -1;
+    }
+    flag_idx = obj_get(doc, pcre_idx, "multiline");
+    if (flag_idx >= 0 &&
+        !tok_is_bool(doc->js, &doc->tokens[flag_idx], &out->multiline)) {
+        snprintf(err, errlen, "pcre.multiline must be a boolean");
+        return -1;
+    }
+    out->pattern = strdup(buf);
+    if (out->pattern == NULL) {
+        snprintf(err, errlen, "out of memory");
+        return -1;
+    }
+    {
+        uint32_t opts = PCRE2_UTF;
+        int errcode = 0;
+        PCRE2_SIZE erroff = 0;
+        pcre2_code *re;
+        if (out->nocase) opts |= PCRE2_CASELESS;
+        if (out->dotall) opts |= PCRE2_DOTALL;
+        if (out->multiline) opts |= PCRE2_MULTILINE;
+        re = pcre2_compile((PCRE2_SPTR)out->pattern, PCRE2_ZERO_TERMINATED,
+                           opts, &errcode, &erroff, NULL);
+        if (re == NULL) {
+            PCRE2_UCHAR msg[128];
+            pcre2_get_error_message(errcode, msg, sizeof(msg));
+            snprintf(err, errlen, "pcre compile error at %zu: %s",
+                     (size_t)erroff, (const char *)msg);
+            free(out->pattern);
+            out->pattern = NULL;
+            return -1;
+        }
+        out->code = re;
+    }
+    out->present = true;
+    return 0;
+#endif
 }
 
 static int parse_threshold(const struct jdoc *doc, int rule_idx,
@@ -764,7 +1015,9 @@ static int parse_rule(const struct jdoc *doc, int rule_idx, struct rule *rule,
                           &rule->sport_count, err, errlen) != 0 ||
         parse_port_ranges(doc, obj_get(doc, rule_idx, "dport"), &rule->dport,
                           &rule->dport_count, err, errlen) != 0 ||
-        parse_payload(doc, rule_idx, &rule->payload, err, errlen) != 0 ||
+        parse_contents(doc, rule_idx, &rule->contents, &rule->content_count,
+                       err, errlen) != 0 ||
+        parse_pcre(doc, rule_idx, &rule->pcre, err, errlen) != 0 ||
         parse_threshold(doc, rule_idx, &rule->threshold, err, errlen) != 0) {
         free_rule_fields(rule);
         return -1;
@@ -927,36 +1180,283 @@ static bool byte_equal(uint8_t left, uint8_t right, bool nocase) {
     return tolower((int)left) == tolower((int)right);
 }
 
-static bool payload_match(const struct payload_pattern *pattern,
-                          const struct packet_info *pkt) {
+static bool match_contents_rec(const struct payload_pattern *contents,
+                               size_t count, size_t idx, size_t prev_end,
+                               const struct packet_info *pkt) {
+    const struct payload_pattern *c;
     size_t start;
     size_t end;
-    if (!pattern->present) {
+    if (idx >= count) {
         return true;
     }
-    if (pkt->payload == NULL || pattern->offset > pkt->payload_len) {
+    c = &contents[idx];
+    if (!c->present) {
+        return match_contents_rec(contents, count, idx + 1, prev_end, pkt);
+    }
+    if (pkt->payload == NULL) {
         return false;
     }
-    start = pattern->offset;
-    end = pkt->payload_len;
-    if (pattern->depth > 0 && start + pattern->depth < end) {
-        end = start + pattern->depth;
+    if (idx > 0 && (c->has_distance || c->has_within)) {
+        long long rel = (long long)prev_end +
+                        (c->has_distance ? (long long)c->distance : 0LL);
+        if (rel < 0 || (size_t)rel > pkt->payload_len) {
+            return false;
+        }
+        start = (size_t)rel;
+        end = pkt->payload_len;
+        if (c->has_within && c->within > 0 && c->within < end - start) {
+            end = start + c->within;
+        }
+    } else {
+        if (c->offset > pkt->payload_len) {
+            return false;
+        }
+        start = c->offset;
+        end = pkt->payload_len;
+        if (c->depth > 0 && c->depth < end - start) {
+            end = start + c->depth;
+        }
     }
-    if (pattern->len > end - start) {
+    if (c->len == 0 || c->len > end - start) {
         return false;
     }
-    for (size_t i = start; i + pattern->len <= end; i++) {
+    for (size_t i = start; i <= end - c->len; i++) {
         bool equal = true;
-        for (size_t k = 0; k < pattern->len; k++) {
-            if (!byte_equal(pkt->payload[i + k], pattern->bytes[k],
-                            pattern->nocase)) {
+        for (size_t k = 0; k < c->len; k++) {
+            if (!byte_equal(pkt->payload[i + k], c->bytes[k], c->nocase)) {
                 equal = false;
                 break;
             }
         }
         if (equal) {
+            if (idx + 1 == count) {
+                return true;
+            }
+            if (match_contents_rec(contents, count, idx + 1, i + c->len, pkt)) {
+                return true;
+            }
+            if (!contents[idx + 1].has_distance && !contents[idx + 1].has_within) {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+static bool pcre_match(const struct pcre_pattern *pcre,
+                       const struct packet_info *pkt) {
+    if (!pcre->present) {
+        return true;
+    }
+#ifndef RAVELIN_ENABLE_PCRE2
+    (void)pkt;
+    return false;
+#else
+    if (pcre->code == NULL || pkt->payload == NULL || pkt->payload_len == 0) {
+        return false;
+    }
+    pcre2_match_data *mdata =
+        pcre2_match_data_create_from_pattern((const pcre2_code *)pcre->code,
+                                             NULL);
+    if (mdata == NULL) {
+        return false;
+    }
+    int rc = pcre2_match((const pcre2_code *)pcre->code,
+                         (PCRE2_SPTR)pkt->payload, (PCRE2_SIZE)pkt->payload_len,
+                         0, 0, mdata, NULL);
+    pcre2_match_data_free(mdata);
+    return rc >= 0;
+#endif
+}
+
+static void parse_transport(const uint8_t *data, size_t len,
+                            struct packet_info *out) {
+    out->payload = NULL;
+    out->payload_len = 0;
+    if (out->proto == IPPROTO_TCP) {
+        size_t header_len;
+        if (len < 20) {
+            return;
+        }
+        header_len = (size_t)(data[12] >> 4) * 4;
+        if (header_len < 20 || header_len > len) {
+            return;
+        }
+        out->sport = (uint16_t)(((uint16_t)data[0] << 8) | data[1]);
+        out->dport = (uint16_t)(((uint16_t)data[2] << 8) | data[3]);
+        if (header_len < len) {
+            out->payload = data + header_len;
+            out->payload_len = len - header_len;
+        }
+        return;
+    }
+    if (out->proto == IPPROTO_UDP) {
+        size_t udp_len;
+        size_t avail;
+        if (len < 8) {
+            return;
+        }
+        udp_len = (size_t)(((uint16_t)data[4] << 8) | data[5]);
+        if (udp_len < 8) {
+            return;
+        }
+        out->sport = (uint16_t)(((uint16_t)data[0] << 8) | data[1]);
+        out->dport = (uint16_t)(((uint16_t)data[2] << 8) | data[3]);
+        avail = (udp_len < len) ? udp_len : len;
+        if (avail > 8) {
+            out->payload = data + 8;
+            out->payload_len = avail - 8;
+        }
+        return;
+    }
+    if (out->proto == IPPROTO_ICMP || out->proto == IPPROTO_ICMPV6) {
+        out->sport = 0;
+        out->dport = 0;
+        if (len < 8) {
+            return;
+        }
+        if (len > 8) {
+            out->payload = data + 8;
+            out->payload_len = len - 8;
+        }
+        return;
+    }
+    if (len > 0) {
+        out->payload = data;
+        out->payload_len = len;
+    }
+}
+
+static bool parse_ipv4(const uint8_t *data, size_t len,
+                       struct packet_info *out) {
+    size_t ihl;
+    size_t tot_len;
+    size_t effective_len;
+    uint16_t frag;
+    if (len < 20) {
+        return false;
+    }
+    if ((data[0] >> 4) != 4) {
+        return false;
+    }
+    ihl = (size_t)(data[0] & 0x0f) * 4;
+    if (ihl < 20 || ihl > len) {
+        return false;
+    }
+    tot_len = (size_t)(((uint16_t)data[2] << 8) | data[3]);
+    if (tot_len < ihl) {
+        return false;
+    }
+    effective_len = (tot_len < len) ? tot_len : len;
+    if (ihl > effective_len) {
+        return false;
+    }
+    out->family = AF_INET;
+    memcpy(out->src, data + 12, 4);
+    memcpy(out->dst, data + 16, 4);
+    out->proto = data[9];
+    out->sport = 0;
+    out->dport = 0;
+    frag = (uint16_t)(((uint16_t)data[6] << 8) | data[7]);
+    if ((frag & 0x1fff) == 0 && ihl < effective_len) {
+        parse_transport(data + ihl, effective_len - ihl, out);
+    }
+    return true;
+}
+
+static bool is_ipv6_ext(uint8_t proto) {
+    return proto == IPPROTO_HOPOPTS || proto == IPPROTO_ROUTING ||
+           proto == IPPROTO_DSTOPTS || proto == IPPROTO_FRAGMENT ||
+           proto == IPPROTO_AH;
+}
+
+static bool parse_ipv6(const uint8_t *data, size_t len,
+                       struct packet_info *out) {
+    uint8_t nexthdr;
+    size_t plen;
+    size_t effective_len;
+    size_t offset;
+    int hops = 0;
+    if (len < 40) {
+        return false;
+    }
+    if ((data[0] >> 4) != 6) {
+        return false;
+    }
+    plen = (size_t)(((uint16_t)data[4] << 8) | data[5]);
+    effective_len = len;
+    nexthdr = data[6];
+    if ((plen > 0 || nexthdr != IPPROTO_HOPOPTS) &&
+        40 + plen < effective_len) {
+        effective_len = 40 + plen;
+    }
+    out->family = AF_INET6;
+    memcpy(out->src, data + 8, 16);
+    memcpy(out->dst, data + 24, 16);
+    out->sport = 0;
+    out->dport = 0;
+    offset = 40;
+    while (hops++ < MAX_IPV6_EXT) {
+        const uint8_t *ext;
+        uint8_t next;
+        size_t extlen;
+        if (!is_ipv6_ext(nexthdr)) {
+            break;
+        }
+        if (effective_len - offset < 2) {
+            out->proto = nexthdr;
             return true;
         }
+        ext = data + offset;
+        next = ext[0];
+        if (nexthdr == IPPROTO_FRAGMENT) {
+            uint16_t frag;
+            if (effective_len - offset < 8) {
+                out->proto = nexthdr;
+                return true;
+            }
+            frag = (uint16_t)(((uint16_t)ext[2] << 8) | ext[3]);
+            if ((frag & 0xfff8) != 0) {
+                out->proto = next;
+                return true;
+            }
+            extlen = 8;
+        } else if (nexthdr == IPPROTO_AH) {
+            if (effective_len - offset < 8) {
+                out->proto = nexthdr;
+                return true;
+            }
+            extlen = ((size_t)ext[1] + 2) * 4;
+        } else {
+            extlen = ((size_t)ext[1] + 1) * 8;
+        }
+        if (extlen < 8 || extlen > effective_len - offset) {
+            out->proto = nexthdr;
+            return true;
+        }
+        offset += extlen;
+        nexthdr = next;
+    }
+    out->proto = nexthdr;
+    if (is_ipv6_ext(nexthdr) || nexthdr == IPPROTO_NONE) {
+        return true;
+    }
+    if (offset < effective_len) {
+        parse_transport(data + offset, effective_len - offset, out);
+    }
+    return true;
+}
+
+bool packet_parse(const uint8_t *data, size_t len, struct packet_info *out) {
+    if (data == NULL || len == 0 || out == NULL) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    if ((data[0] >> 4) == 4) {
+        return parse_ipv4(data, len, out);
+    }
+    if ((data[0] >> 4) == 6) {
+        return parse_ipv6(data, len, out);
     }
     return false;
 }
@@ -978,7 +1478,11 @@ static bool rule_matches(const struct rule *rule,
         !port_list_match(rule->dport, rule->dport_count, pkt->dport)) {
         return false;
     }
-    return payload_match(&rule->payload, pkt);
+    if (rule->content_count > 0 &&
+        !match_contents_rec(rule->contents, rule->content_count, 0, 0, pkt)) {
+        return false;
+    }
+    return pcre_match(&rule->pcre, pkt);
 }
 
 static uint32_t threshold_hash(uint32_t sid, int family, const uint8_t *addr) {
