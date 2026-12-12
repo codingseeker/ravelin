@@ -1,0 +1,1 @@
+{"schema_version":2,"rules":[{"sid":99,"action":"drop","proto":"tcp","dport":[[80,80]],"contents":[{"hex":"474554"},{"hex":"61646d696e","distance":0,"within":16}]}]}

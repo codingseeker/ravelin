@@ -123,6 +123,8 @@ bool packet_parse(const uint8_t *data, size_t len, struct packet_info *out);
 bool rules_pcre2_enabled(void);
 
 struct ruleset *rules_load(const char *path, char *err, size_t errlen);
+struct ruleset *rules_load_mem(const char *js, size_t len,
+                               char *err, size_t errlen);
 void rules_free(struct ruleset *rs);
 
 typedef int (*rules_event_cb)(const struct rule *rule,

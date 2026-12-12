@@ -52,12 +52,12 @@ The Python control plane is split into focused modules:
 |---|---|
 | `schema.py` | Strict policy validation, v1 migration, defaults, dataclasses, runtime and fingerprint documents. |
 | `rules.py` | Structured rule validation, constrained Snort-style `.rules` parser, SID uniqueness, engine JSON compilation. |
-| `nft.py` | Two-chain ruleset builder, panic ruleset, kernel JSON canonicalization, atomic batch apply. |
-| `sync.py` | File locking, target construction, kernel diffing, idempotent apply, atomic output writes, panic fallback. |
-| `denylist.py` | Versioned denylist document, legacy migration, atomic writes. |
-| `correlate.py` | Tails honeypot and alert logs, owns TTL blocks, triggers in-process applies. |
+| `nft.py` | Two-chain ruleset builder, named denylist sets, panic ruleset, JSON canonicalization, incremental set sync and atomic batch apply. |
+| `sync.py` | File locking, target construction, kernel diffing, non-mutating `diff` preview, idempotent apply, atomic output writes, panic fallback. |
+| `denylist.py` | Versioned denylist document, `max_entries` cap with deterministic eviction, legacy migration, atomic writes. |
+| `correlate.py` | Tails honeypot and alert logs, enforces `min_hits`/`require_established`/UDP thresholds, owns TTL blocks, triggers in-process applies. |
 | `honeypot.py` | Standard-library asyncio decoy listener. |
-| `cli.py` | `apply`, `validate`, `honeypot`, and `correlate` subcommands. |
+| `cli.py` | `apply`, `validate`, `diff`, `honeypot`, and `correlate` subcommands. |
 
 Thin wrappers keep operator ergonomics stable:
 
@@ -97,7 +97,9 @@ Engine rules support:
 - Actions: `alert`, `drop`, `block`, `honeypot-tag`.
 - Protocol: `tcp`, `udp`, `icmp`, `any`.
 - Source/destination CIDRs and port ranges.
-- Payload byte patterns with `nocase`, `offset`, and `depth`.
+- Payload byte patterns (`payload` or multi-clause `contents`) with `nocase`,
+  `offset`, `depth`, and relative `distance`/`within` offsets, plus optional
+  PCRE2 regex matching when built with `libpcre2-8`.
 - Thresholds tracked by source or destination within a time window.
 - A TTL hint for `block` rules consumed by the correlator.
 
@@ -165,6 +167,11 @@ autoblock:
   allowlist: []
   sources: [honeypot, alerts]
   block_on_honeypot_tag: false
+  min_hits: 1
+  hit_window_seconds: 60
+  require_established: true
+  udp_min_hits: 3
+  udp_window_seconds: 60
 paths:
   runtime_dir: /run/ravelin
   rules: /run/ravelin/rules.json
@@ -228,8 +235,10 @@ alert tcp any any -> any 80 (sid:2000003; content:"|47 45 54 20|"; nocase;)
 ```
 
 Supported options: `sid`, `rev`, `msg`, `content`, `nocase`, `offset`,
-`depth`, `threshold`, `ttl`, `tag`. Negated content and unsupported Snort
-options are rejected. Duplicate SIDs across all sources fail validation.
+`depth`, `distance`, `within`, `pcre` (when built with PCRE2), `threshold`,
+`ttl`, `tag`. Negated content and unsupported Snort options are rejected, and
+`pcre` fails validation when `ravelin-engine` lacks PCRE2 support. Duplicate
+SIDs across all sources fail validation.
 
 Compiled engine JSON:
 
@@ -335,7 +344,10 @@ decision in the pull request that changes them.
 
 ## HTTP API
 
-The default listen address is `127.0.0.1:9191`; pass `--listen` to change it.
+The default listen address is `127.0.0.1:9191`; pass `--listen` to change it
+(or `--listen none` with `--unix-socket`). Optional `--unix-socket` binds a
+`0600` Unix domain socket, and `--auth-token`, `--auth-token-file`, or
+`RAVELIN_API_TOKEN` enforces `Authorization: Bearer` on mutating endpoints.
 The daemon also parameterizes `--config`, `--runtime`, `--engine`, `--python`,
 `--python-bin`, and `--nft`.
 The Host guard compares against the configured address and treats
@@ -363,6 +375,7 @@ not make health fail.
 
 Other endpoints:
 
+- `GET /metrics` (JSON counters or Prometheus text via `?format=prometheus`)
 - `POST /policy/validate`
 - `POST /policy/reload`
 - `POST /rules/reload` (compatibility alias)
@@ -371,12 +384,14 @@ Other endpoints:
 ## Testing
 
 - `python3 -m unittest discover -s tests -v` covers schema validation, rule
-  parsing, ruleset shape, idempotent apply, kernel drift, panic fallback,
-  denylist behavior, correlation, and log rotation.
-- `make all`, `go test ./...`, `go vet ./...`, and `bash -n scripts/*.sh`
-  cover the compiled artifacts and scripts.
+  parsing (including property/fuzz tests), ruleset shape, idempotent apply,
+  incremental named-set sync, `diff` previews, kernel drift, panic fallback,
+  denylist behavior, anti-spoofing correlation, and log rotation.
+- `make all`, `make -C c-engine test`, `make -C c-engine fuzz-smoke`,
+  `go test -count=1 ./...`, `go vet ./...`, and `bash -n scripts/*.sh`
+  cover the compiled artifacts, C/libFuzzer harnesses, and scripts.
 - `sudo scripts/smoke_test.sh` is the root-only end-to-end check. It applies
   policy, verifies the two-chain layout, rejects an invalid policy, checks
-  idempotency, exercises the API, the honeypot, watchdog restoration,
-  engine restart, and Host-header rejection. It tracks explicit process
-  groups and PIDs; it does not use `pkill -f`.
+  idempotency, exercises the API (including `/metrics`), the honeypot,
+  watchdog restoration, engine restart, and Host-header rejection. It tracks
+  explicit process groups and PIDs; it does not use `pkill -f`.

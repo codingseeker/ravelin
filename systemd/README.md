@@ -135,19 +135,27 @@ the sandbox; it does not create missing paths.
 
 Both units use:
 
-- `NoNewPrivileges=true`
+- `NoNewPrivileges=yes`
 - `ProtectSystem=strict`
-- `ProtectHome=true`
-- `PrivateTmp=true`
+- `ProtectHome=yes`
+- `PrivateTmp=yes`
+- `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectKernelLogs=yes`
+- `ProtectControlGroups=yes`, `ProtectHostname=yes`, `ProtectClock=yes`
+- `RestrictRealtime=yes`, `RestrictSUIDSGID=yes`, `LockPersonality=yes`
+- `SystemCallArchitectures=native`
 - `ReadWritePaths` limited to the runtime and/or log directories
 
 `ravelin.service` runs as `User=root` because it supervises the C engine and
-the nftables workflow. `AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW` makes
-the required capabilities explicit.
+the nftables workflow. `CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW` and
+`AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW` restrict capabilities to what
+`nft` and `libnetfilter_queue` require, and `RestrictAddressFamilies` allows
+only `AF_INET`, `AF_INET6`, `AF_UNIX`, and `AF_NETLINK`. It also opens
+`/run/ravelin/control.sock` (`0600`) alongside `127.0.0.1:9191`.
 
 The standalone honeypot uses `DynamicUser=yes` and binds only unprivileged
 ports, so it needs no capabilities. It sets `CapabilityBoundingSet=` to the
-empty set and does not set `AmbientCapabilities=`.
+empty set, does not set `AmbientCapabilities=`, and restricts address families
+to `AF_INET`, `AF_INET6`, and `AF_UNIX`.
 
 ## Verify
 

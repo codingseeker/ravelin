@@ -130,6 +130,12 @@ Validate a policy without touching the kernel:
 python3 /opt/ravelin/python/validate.py --policy /etc/ravelin/policy.yaml
 ```
 
+Preview pending kernel/ruleset changes without modifying the firewall:
+
+```sh
+PYTHONPATH=/opt/ravelin/python python3 -m snorpy diff --policy /etc/ravelin/policy.yaml
+```
+
 Apply manually:
 
 ```sh
@@ -180,6 +186,11 @@ autoblock:
   allowlist: []
   sources: [honeypot, alerts]
   block_on_honeypot_tag: false
+  min_hits: 1
+  hit_window_seconds: 60
+  require_established: true
+  udp_min_hits: 3
+  udp_window_seconds: 60
 
 rule_files: []
 rules: []
@@ -215,6 +226,11 @@ watchdog_seconds: 30
 | `autoblock.allowlist` | list of CIDRs | `[]` | Sources never blocked. |
 | `autoblock.sources` | list | `[honeypot, alerts]` | Event sources to consume. |
 | `autoblock.block_on_honeypot_tag` | bool | `false` | Block on `honeypot-tag` alerts. |
+| `autoblock.min_hits` | int | `1` | Hits within `hit_window_seconds` required before blocking. |
+| `autoblock.hit_window_seconds` | int | `60` | Sliding window for `min_hits`. |
+| `autoblock.require_established` | bool | `true` | Require established state for TCP honeypot hits and reject unestablished alerts. |
+| `autoblock.udp_min_hits` | int | `3` | Hits within `udp_window_seconds` required for stateless UDP alerts. |
+| `autoblock.udp_window_seconds` | int | `60` | Sliding window for stateless UDP alerts. |
 | `paths` | mapping | `/run/ravelin`, `/var/log/ravelin` | Absolute, distinct runtime and log paths. |
 | `rules` | list | `[]` | Structured rules. |
 | `rule_files` | list | `[]` | Glob patterns for Snort-style files. |
@@ -300,12 +316,15 @@ Actions:
   correlator.
 
 Supported match fields: `proto`, `src`, `dst`, `sport`, `dport`, `payload`
-(`pattern`, `encoding`, `nocase`, `offset`, `depth`), and `threshold`
+(`pattern`, `encoding`, `nocase`, `offset`, `depth`), `contents` (list of
+content clauses supporting relative `distance` and `within`), optional `pcre`
+(when `ravelin-engine` is built with `libpcre2-8`), and `threshold`
 (`track`, `count`, `seconds`). Empty `src`, `dst`, `sport`, or `dport` means
 `any`. A port may be an integer, a range string such as `"1024:65535"`, or a
-list of either. Rule files support `sid`, `rev`, `msg`, `content`, `nocase`,
-`offset`, `depth`, `threshold`, `ttl`, and `tag`; unsupported or negated
-options are rejected.
+list of either. Rule files support `sid`, `rev`, `msg`, multiple `content`
+clauses, `nocase`, `offset`, `depth`, `distance`, `within`, `pcre` (when
+PCRE2 is enabled), `threshold`, `ttl`, and `tag`; negated options, unknown
+options, and `pcre` when PCRE2 is disabled are rejected.
 
 Alerts are JSON lines in `/var/log/ravelin/alerts.jsonl`:
 
@@ -377,9 +396,13 @@ probing or compromised client from using the decoy as a pivot.
 
 ## HTTP API
 
-The default listen address is `127.0.0.1:9191`; pass `--listen` to change it.
-Requests whose `Host` header does not match the configured address or a
-loopback alias are rejected with HTTP 400.
+The default listen address is `127.0.0.1:9191`; pass `--listen` to change it
+(or `--listen none` when using `--unix-socket` alone). Pass `--unix-socket`
+to also listen on a `0600` Unix domain socket (for example
+`/run/ravelin/control.sock`), and optionally `--auth-token`,
+`--auth-token-file`, or `RAVELIN_API_TOKEN` to require `Authorization: Bearer`
+on mutating endpoints. Requests over TCP whose `Host` header does not match
+the configured address or a loopback alias are rejected with HTTP 400.
 
 `GET /health`:
 
@@ -403,6 +426,9 @@ health.
 
 Endpoints:
 
+- `GET /metrics` returns structured JSON counters (`packets_inspected`,
+  `alerts_emitted`, `drops`, `active_denylist_count`, `child_restarts`) or
+  Prometheus text format with `?format=prometheus`.
 - `POST /policy/validate` compiles and validates, without applying.
 - `POST /policy/reload` validates, applies, and reconciles children.
 - `POST /rules/reload` is a compatibility alias.
@@ -418,14 +444,16 @@ Endpoints:
 - Snorpy refuses to emit a non-bypass queue.
 - Panic recovery installs loopback and established/related only.
 
-### Idempotent applies
+### Idempotent applies and incremental set sync
 
 `apply_rules.py` acquires `/run/ravelin/apply.lock`, builds the target,
 compares the canonical kernel state (ignoring handles, counters, and packet
 counts) and the fingerprint, and skips the kernel entirely when both match.
-A policy change, denylist change, missing table, out-of-band table change, or
-stale fingerprint forces a real apply. The table is replaced in one nft batch,
-so there is no unfirewalled gap.
+When `table inet ravelin` already matches policy, rules, and chain/set
+structure and only `denylist.json` entries changed, Snorpy syncs the named
+sets `denylist_v4` and `denylist_v6` incrementally with `add element` /
+`delete element` batches. Any policy, rule, or structural drift triggers a
+full atomic `nft` table replacement, leaving no unfirewalled gap.
 
 The fingerprint lives at `/run/ravelin/.last-applied-fingerprint`. The
 directory is tmpfs, so the first boot always applies. A failed apply never
@@ -440,9 +468,10 @@ sudo scripts/smoke_test.sh
 ```
 
 It verifies the two-chain layout, default-deny, rejection of an invalid
-policy without kernel changes, idempotency, the API, the honeypot, watchdog
-restoration after deletion, engine restart, and Host-header rejection. It
-tracks explicit process groups and PIDs and does not use `pkill -f`.
+policy without kernel changes, idempotency, the API (including `/metrics`),
+the honeypot, watchdog restoration after deletion, engine restart, and
+Host-header rejection. It tracks explicit process groups and PIDs and does
+not use `pkill -f`.
 
 Regression tests need no root privileges:
 
@@ -451,13 +480,16 @@ python3 -m unittest discover -s tests -v
 ```
 
 They cover schema validation and migration, structured and Snort-style rule
-parsing, ruleset shape, panic rules, state canonicalization, idempotent apply,
-kernel-drift detection, denylist migration, correlation, honeypot rate
-limits, and log rotation. Also run:
+parsing (including property/fuzz tests), ruleset shape, panic rules, state
+canonicalization, idempotent apply and incremental set sync, `diff` previews,
+kernel-drift detection, denylist capping/migration, anti-spoofing correlation,
+honeypot rate limits, and log rotation. Also run:
 
 ```sh
 make all
-go test ./...
+make -C c-engine test
+make -C c-engine fuzz-smoke   # requires clang with libFuzzer
+go test -count=1 ./...
 go vet ./...
 bash -n scripts/*.sh
 ```
@@ -473,11 +505,10 @@ bash -n scripts/*.sh
 
 ## Roadmap
 
-- Richer Snort option coverage (`pcre`, `flow`, `byte_test`).
+- Richer Snort option coverage (`flow`, `byte_test`).
 - eBPF backend as an alternative to NFQUEUE.
 - TOML configuration alongside YAML.
 - IPv6 honeypot listeners.
-- Prometheus metrics for verdicts, restarts, and correlation.
 
 ## License
 

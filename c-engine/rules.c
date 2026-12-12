@@ -1025,10 +1025,9 @@ static int parse_rule(const struct jdoc *doc, int rule_idx, struct rule *rule,
     return 0;
 }
 
-struct ruleset *rules_load(const char *path, char *err, size_t errlen) {
+struct ruleset *rules_load_mem(const char *js, size_t len,
+                               char *err, size_t errlen) {
     char dummy[256];
-    size_t len = 0;
-    char *js = NULL;
     jsmntok_t *tokens = NULL;
     struct ruleset *rs = NULL;
     struct jdoc doc;
@@ -1041,13 +1040,16 @@ struct ruleset *rules_load(const char *path, char *err, size_t errlen) {
         errlen = sizeof(dummy);
     }
     err[0] = '\0';
-    js = read_file(path, &len, err, errlen);
     if (js == NULL) {
+        snprintf(err, errlen, "rules buffer is NULL");
+        return NULL;
+    }
+    if (len > MAX_RULES_FILE) {
+        snprintf(err, errlen, "rules buffer too large");
         return NULL;
     }
     tokens = parse_tokens(js, len, &count, err, errlen);
     if (tokens == NULL) {
-        free(js);
         return NULL;
     }
     doc.js = js;
@@ -1057,7 +1059,6 @@ struct ruleset *rules_load(const char *path, char *err, size_t errlen) {
     if (rs == NULL) {
         snprintf(err, errlen, "out of memory");
         free(tokens);
-        free(js);
         return NULL;
     }
     rs->threshold_count = RAVELIN_THRESHOLD_SLOTS;
@@ -1102,13 +1103,30 @@ struct ruleset *rules_load(const char *path, char *err, size_t errlen) {
         idx += tok_skip(&doc, idx);
     }
     free(tokens);
-    free(js);
     return rs;
 fail:
     rules_free(rs);
     free(tokens);
-    free(js);
     return NULL;
+}
+
+struct ruleset *rules_load(const char *path, char *err, size_t errlen) {
+    char dummy[256];
+    size_t len = 0;
+    char *js = NULL;
+    struct ruleset *rs = NULL;
+    if (err == NULL || errlen == 0) {
+        err = dummy;
+        errlen = sizeof(dummy);
+    }
+    err[0] = '\0';
+    js = read_file(path, &len, err, errlen);
+    if (js == NULL) {
+        return NULL;
+    }
+    rs = rules_load_mem(js, len, err, errlen);
+    free(js);
+    return rs;
 }
 
 void rules_free(struct ruleset *rs) {
