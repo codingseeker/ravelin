@@ -1,13 +1,16 @@
 package orchestrator
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -301,6 +304,17 @@ func (m *Manager) snapshot() runtimeconfig.Runtime {
 	return runtimeconfig.Runtime{}
 }
 
+func (m *Manager) engineStatsPath() string {
+	cfg := m.snapshot()
+	if cfg.Paths.RuntimeDir != "" {
+		return filepath.Join(cfg.Paths.RuntimeDir, "engine-stats.json")
+	}
+	if m.runtimePath != "" {
+		return filepath.Join(filepath.Dir(m.runtimePath), "engine-stats.json")
+	}
+	return ""
+}
+
 func (m *Manager) engineCommand() (*exec.Cmd, error) {
 	cfg := m.snapshot()
 	args := []string{
@@ -308,6 +322,9 @@ func (m *Manager) engineCommand() (*exec.Cmd, error) {
 		"--rules", cfg.Engine.RulesPath,
 		"--alerts", cfg.Engine.AlertsPath,
 		"--max-queue-len", strconv.Itoa(cfg.Engine.MaxQueueLen),
+	}
+	if statsPath := m.engineStatsPath(); statsPath != "" {
+		args = append(args, "--stats", statsPath)
 	}
 	cmd := exec.Command(m.enginePath, args...)
 	cmd.Stdout = os.Stderr
@@ -784,4 +801,120 @@ func (m *Manager) RestartHoneypot() error {
 		return fmt.Errorf("honeypot is disabled")
 	}
 	return honeypot.Restart()
+}
+
+type engineStatsDoc struct {
+	PacketsInspected uint64 `json:"packets_inspected"`
+	AlertsEmitted    uint64 `json:"alerts_emitted"`
+	PacketsDropped   uint64 `json:"packets_dropped"`
+}
+
+type denylistDoc struct {
+	Entries []struct {
+		IP      string  `json:"ip"`
+		Expires float64 `json:"expires"`
+	} `json:"entries"`
+	IPs []string `json:"ips"`
+}
+
+type alertLine struct {
+	Verdict string `json:"verdict"`
+}
+
+func readEngineStats(path string) (engineStatsDoc, bool) {
+	if path == "" {
+		return engineStatsDoc{}, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return engineStatsDoc{}, false
+	}
+	var doc engineStatsDoc
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return engineStatsDoc{}, false
+	}
+	return doc, true
+}
+
+func countAlertsFile(path string) (alerts uint64, drops uint64) {
+	if path == "" {
+		return 0, 0
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return 0, 0
+	}
+	defer func() { _ = file.Close() }()
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var entry alertLine
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			continue
+		}
+		alerts++
+		if strings.EqualFold(entry.Verdict, "DROP") {
+			drops++
+		}
+	}
+	return alerts, drops
+}
+
+func countActiveDenylist(path string, now float64) int {
+	if path == "" {
+		return 0
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	var doc denylistDoc
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return 0
+	}
+	if len(doc.Entries) > 0 {
+		seen := map[string]bool{}
+		for _, entry := range doc.Entries {
+			if entry.IP == "" || entry.Expires <= now {
+				continue
+			}
+			seen[entry.IP] = true
+		}
+		return len(seen)
+	}
+	return len(doc.IPs)
+}
+
+func (m *Manager) Metrics() api.Metrics {
+	cfg := m.snapshot()
+	engineState := m.EngineState()
+	honeypotState := m.HoneypotState()
+	correlatorState := m.CorrelatorState()
+
+	var packetsInspected, alertsEmitted, drops uint64
+	if stats, ok := readEngineStats(m.engineStatsPath()); ok {
+		packetsInspected = stats.PacketsInspected
+		alertsEmitted = stats.AlertsEmitted
+		drops = stats.PacketsDropped
+	} else {
+		alertsEmitted, drops = countAlertsFile(cfg.Paths.Alerts)
+	}
+
+	activeDenylist := countActiveDenylist(cfg.Paths.Denylist, float64(time.Now().Unix()))
+	return api.Metrics{
+		PacketsInspected:    packetsInspected,
+		AlertsEmitted:       alertsEmitted,
+		Drops:               drops,
+		ActiveDenylistCount: activeDenylist,
+		ChildRestarts: api.ChildRestarts{
+			Engine:    engineState.Restarts,
+			Honeypot:  honeypotState.Restarts,
+			Autoblock: correlatorState.Restarts,
+			Total:     engineState.Restarts + honeypotState.Restarts + correlatorState.Restarts,
+		},
+	}
 }

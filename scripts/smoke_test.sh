@@ -381,4 +381,12 @@ if [[ "$host_code" != "400" ]]; then
 fi
 pass "non-loopback Host header rejected"
 
+if ! metrics="$(curl -sf --max-time 5 "$API/metrics")"; then
+    fail "GET /metrics returns structured counters" "metrics endpoint failed"
+fi
+if ! jq -e 'has("packets_inspected") and has("alerts_emitted") and has("drops") and has("active_denylist_count") and (.child_restarts | has("total"))' >/dev/null 2>&1 <<< "$metrics"; then
+    fail "GET /metrics returns structured counters" "unexpected metrics payload: $metrics"
+fi
+pass "GET /metrics returns structured counters"
+
 exit "$FAILED"

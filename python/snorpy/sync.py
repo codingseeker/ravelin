@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from . import nft
 from .denylist import load_ips
 from .errors import NftError
-from .rules import compile_rules
+from .rules import compile_rules, load_compiled_rules
 from .schema import load_policy
 from .util import atomic_write, ensure_parent, log_json, read_text_if_exists, stable_json
 
@@ -153,6 +153,106 @@ def validate(options):
     return _validation_report(build_target(options))
 
 
+def _diff_chains(current_chains, target_chains):
+    cur_map = {item.get("name"): item for item in current_chains}
+    tgt_map = {item.get("name"): item for item in target_chains}
+    added = [name for name in sorted(tgt_map) if name not in cur_map]
+    removed = [name for name in sorted(cur_map) if name not in tgt_map]
+    modified = [
+        name for name in sorted(set(cur_map) & set(tgt_map))
+        if cur_map[name] != tgt_map[name]
+    ]
+    return {"added": added, "removed": removed, "modified": modified}
+
+
+def _diff_rules(current_rules, target_rules):
+    cur_encoded = [stable_json(item) for item in current_rules]
+    tgt_encoded = [stable_json(item) for item in target_rules]
+    cur_set = set(cur_encoded)
+    tgt_set = set(tgt_encoded)
+    added = [item for item, enc in zip(target_rules, tgt_encoded) if enc not in cur_set]
+    removed = [item for item, enc in zip(current_rules, cur_encoded) if enc not in tgt_set]
+    return {
+        "added": added,
+        "removed": removed,
+        "current_count": len(current_rules),
+        "target_count": len(target_rules),
+    }
+
+
+def _diff_compiled_rules(current_rules, target_rules):
+    cur_map = {
+        item.get("sid"): item for item in current_rules
+        if isinstance(item, dict) and isinstance(item.get("sid"), int)
+    }
+    tgt_map = {
+        item.get("sid"): item for item in target_rules
+        if isinstance(item, dict) and isinstance(item.get("sid"), int)
+    }
+    added = sorted(sid for sid in tgt_map if sid not in cur_map)
+    removed = sorted(sid for sid in cur_map if sid not in tgt_map)
+    modified = sorted(
+        sid for sid in set(cur_map) & set(tgt_map)
+        if cur_map[sid] != tgt_map[sid]
+    )
+    return {
+        "added_sids": added,
+        "removed_sids": removed,
+        "modified_sids": modified,
+    }
+
+
+def diff(options):
+    """Compare current policy, compiled rules, and kernel state without mutating."""
+    target = build_target(options)
+    snapshot = nft.list_table(options.nft_path)
+    target_state = nft.target_state(target.ruleset)
+    snapshot_state = {
+        "chains": snapshot.chains,
+        "rules": snapshot.rules,
+        "sets": snapshot.sets,
+    }
+    fingerprint_match = read_fingerprint(
+        target.paths.fingerprint) == target.fingerprint
+    kernel_match = snapshot.present and snapshot_state == target_state
+    structural_match = (
+        snapshot.present
+        and nft.structural_state(snapshot_state) == nft.structural_state(target_state)
+    )
+    set_delta = nft.denylist_set_delta(snapshot_state, target_state)
+
+    if not snapshot.present or not structural_match:
+        apply_mode = "full_replace"
+    elif not kernel_match:
+        apply_mode = "incremental_set"
+    elif not fingerprint_match:
+        apply_mode = "metadata"
+    else:
+        apply_mode = "none"
+
+    compiled_diff = _diff_compiled_rules(
+        load_compiled_rules(target.paths.rules), target.rules)
+    chains_diff = _diff_chains(snapshot.chains, target_state["chains"])
+    rules_diff = _diff_rules(snapshot.rules, target_state["rules"])
+    has_changes = (
+        apply_mode != "none"
+        or bool(compiled_diff["added_sids"])
+        or bool(compiled_diff["removed_sids"])
+        or bool(compiled_diff["modified_sids"])
+    )
+    return {
+        "event": "diff",
+        "kernel_table": "present" if snapshot.present else "missing",
+        "apply_mode": apply_mode,
+        "fingerprint_changed": not fingerprint_match,
+        "has_changes": has_changes,
+        "chains": chains_diff,
+        "nft_rules": rules_diff,
+        "denylist_sets": set_delta,
+        "compiled_rules": compiled_diff,
+    }
+
+
 def apply(options):
     initial = build_target(options)
     if options.validate_only:
@@ -169,10 +269,12 @@ def apply(options):
         target = build_target(options)
         snapshot = nft.list_table(options.nft_path)
         target_state = nft.target_state(target.ruleset)
-        kernel_match = snapshot.present and {
+        snapshot_state = {
             "chains": snapshot.chains,
             "rules": snapshot.rules,
-        } == target_state
+            "sets": snapshot.sets,
+        }
+        kernel_match = snapshot.present and snapshot_state == target_state
         fingerprint_match = read_fingerprint(
             target.paths.fingerprint) == target.fingerprint
 
@@ -189,6 +291,17 @@ def apply(options):
                 target, "reconciled",
                 "kernel matches; metadata restored",
                 {"outputs_written": True})
+
+        if (snapshot.present
+                and nft.structural_state(snapshot_state)
+                == nft.structural_state(target_state)):
+            delta = nft.denylist_set_delta(snapshot_state, target_state)
+            if delta:
+                nft.apply_set_delta(options.nft_path, delta)
+                _write_outputs(target.paths, target)
+                return _report(
+                    target, "ok", "denylist_set_sync",
+                    {"set_delta": delta})
 
         try:
             nft.apply_batch(options.nft_path, target.ruleset, snapshot.present)

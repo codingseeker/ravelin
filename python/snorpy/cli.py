@@ -6,7 +6,7 @@ from .correlate import Correlator, CorrelatorConfig
 from .errors import NftError, SnorpyError, ValidationError
 from .honeypot import Honeypot, check_log_path, set_process_name
 from .schema import load_policy
-from .sync import ApplyOptions, apply, report_validation_error
+from .sync import ApplyOptions, apply, diff, report_validation_error
 from .util import log_json, stable_json
 
 
@@ -33,9 +33,8 @@ def parse_apply_args(argv=None):
     return parser.parse_args(argv)
 
 
-def main_apply(argv=None):
-    args = parse_apply_args(argv)
-    options = ApplyOptions(
+def _options_from_args(args, **extra):
+    return ApplyOptions(
         policy_path=args.policy,
         runtime_path=args.runtime,
         rules_path=args.rules,
@@ -46,6 +45,14 @@ def main_apply(argv=None):
         honeypot_log_path=args.honeypot_log,
         blocks_log_path=args.blocks_log,
         nft_path=args.nft,
+        **extra,
+    )
+
+
+def main_apply(argv=None):
+    args = parse_apply_args(argv)
+    options = _options_from_args(
+        args,
         dry_run=args.dry_run,
         validate_only=args.validate,
         panic_on_error=not args.no_panic,
@@ -93,17 +100,8 @@ def parse_validate_args(argv=None):
 
 def main_validate(argv=None):
     args = parse_validate_args(argv)
-    options = ApplyOptions(
-        policy_path=args.policy,
-        runtime_path=args.runtime,
-        rules_path=args.rules,
-        denylist_path=args.denylist,
-        fingerprint_path=args.fingerprint,
-        lock_path=args.lock,
-        alerts_path=args.alerts,
-        honeypot_log_path=args.honeypot_log,
-        blocks_log_path=args.blocks_log,
-        nft_path=args.nft,
+    options = _options_from_args(
+        args,
         validate_only=True,
         panic_on_error=False,
     )
@@ -130,6 +128,40 @@ def main_validate(argv=None):
             "error": str(exc),
         }, indent=2))
         return 1
+    sys.stdout.write(stable_json(report, indent=2))
+    return 0
+
+
+def parse_diff_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="preview changes between current state and target policy")
+    _add_path_args(parser)
+    return parser.parse_args(argv)
+
+
+def main_diff(argv=None):
+    args = parse_diff_args(argv)
+    options = _options_from_args(
+        args,
+        validate_only=True,
+        panic_on_error=False,
+    )
+    try:
+        report = diff(options)
+    except ValidationError as exc:
+        sys.stdout.write(stable_json({
+            "event": "diff",
+            "ok": False,
+            "error": str(exc),
+        }, indent=2))
+        return 1
+    except (SnorpyError, OSError) as exc:
+        sys.stdout.write(stable_json({
+            "event": "diff",
+            "ok": False,
+            "error": str(exc),
+        }, indent=2))
+        return 3
     sys.stdout.write(stable_json(report, indent=2))
     return 0
 
@@ -320,12 +352,17 @@ def main_correlate(argv=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="snorpy control plane")
-    parser.add_argument("command", choices=("apply", "validate", "honeypot", "correlate"))
+    parser.add_argument(
+        "command",
+        choices=("apply", "validate", "diff", "honeypot", "correlate"),
+    )
     args, rest = parser.parse_known_args(argv)
     if args.command == "apply":
         return main_apply(rest)
     if args.command == "validate":
         return main_validate(rest)
+    if args.command == "diff":
+        return main_diff(rest)
     if args.command == "honeypot":
         return main_honeypot(rest)
     return main_correlate(rest)

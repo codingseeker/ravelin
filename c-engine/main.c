@@ -27,6 +27,7 @@
 struct engine_config {
     const char *rules_path;
     const char *alerts_path;
+    const char *stats_path;
     int queue_num;
     int max_queue_len;
 };
@@ -37,6 +38,11 @@ static struct engine_config g_config;
 static FILE *g_alerts = NULL;
 static volatile sig_atomic_t g_stop = 0;
 static volatile sig_atomic_t g_reload = 0;
+static uint64_t g_packets_inspected = 0;
+static uint64_t g_alerts_emitted = 0;
+static uint64_t g_packets_dropped = 0;
+static bool g_stats_dirty = false;
+static time_t g_last_stats_flush = 0;
 
 static void now_rfc3339(char *buf, size_t len) {
     struct timespec ts;
@@ -142,10 +148,49 @@ static int on_rule_event(const struct rule *rule,
     struct alert_ctx *alert = ctx;
     int drop = rule->action == ACTION_DROP || rule->action == ACTION_BLOCK;
     emit_alert(rule, pkt, drop);
+    g_alerts_emitted++;
     if (drop) {
         alert->drop = 1;
     }
     return drop;
+}
+
+static void flush_stats(bool force) {
+    char tmp[4096];
+    int written;
+    FILE *fp;
+    time_t now;
+    if (g_config.stats_path == NULL) {
+        return;
+    }
+    now = time(NULL);
+    if (!force && (!g_stats_dirty || now == g_last_stats_flush)) {
+        return;
+    }
+    written = snprintf(tmp, sizeof(tmp), "%s.tmp", g_config.stats_path);
+    if (written < 0 || (size_t)written >= sizeof(tmp)) {
+        return;
+    }
+    fp = fopen(tmp, "w");
+    if (fp == NULL) {
+        return;
+    }
+    fprintf(fp,
+            "{\"packets_inspected\":%llu,\"alerts_emitted\":%llu,"
+            "\"packets_dropped\":%llu}\n",
+            (unsigned long long)g_packets_inspected,
+            (unsigned long long)g_alerts_emitted,
+            (unsigned long long)g_packets_dropped);
+    if (fclose(fp) != 0) {
+        unlink(tmp);
+        return;
+    }
+    if (rename(tmp, g_config.stats_path) != 0) {
+        unlink(tmp);
+        return;
+    }
+    g_stats_dirty = false;
+    g_last_stats_flush = now;
 }
 
 static int cb(struct nfq_q_handle *qh, struct nfgenmsg *nfmsg,
@@ -178,8 +223,13 @@ static int cb(struct nfq_q_handle *qh, struct nfgenmsg *nfmsg,
 
     int drop = 0;
     pthread_mutex_lock(&g_lock);
+    g_packets_inspected++;
+    g_stats_dirty = true;
     if (g_rules != NULL) {
         drop = rules_evaluate(g_rules, &info, time(NULL), on_rule_event, &alert);
+    }
+    if (drop || alert.drop) {
+        g_packets_dropped++;
     }
     pthread_mutex_unlock(&g_lock);
 
@@ -297,7 +347,8 @@ static int open_queue(struct nfq_handle **out_h, struct nfq_q_handle **out_qh) {
 static void usage(const char *argv0) {
     fprintf(stderr,
             "usage: %s [--queue N] [--rules PATH] [--alerts PATH] "
-            "[--max-queue-len N] [--features] [--version]\n", argv0);
+            "[--stats PATH] [--max-queue-len N] [--features] [--version]\n",
+            argv0);
 }
 
 static int parse_int_arg(const char *arg, int min_val, int max_val,
@@ -325,6 +376,7 @@ static int parse_args(int argc, char **argv) {
         {"queue", required_argument, NULL, 'q'},
         {"rules", required_argument, NULL, 'r'},
         {"alerts", required_argument, NULL, 'a'},
+        {"stats", required_argument, NULL, 's'},
         {"max-queue-len", required_argument, NULL, 'm'},
         {"features", no_argument, NULL, 'F'},
         {"version", no_argument, NULL, 'V'},
@@ -332,7 +384,7 @@ static int parse_args(int argc, char **argv) {
         {NULL, 0, NULL, 0},
     };
     int opt;
-    while ((opt = getopt_long(argc, argv, "q:r:a:m:FVh", options, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "q:r:a:s:m:FVh", options, NULL)) != -1) {
         switch (opt) {
         case 'q':
             if (parse_int_arg(optarg, 0, 65535, "queue",
@@ -353,6 +405,13 @@ static int parse_args(int argc, char **argv) {
                 return -1;
             }
             g_config.alerts_path = optarg;
+            break;
+        case 's':
+            if (optarg[0] == '\0') {
+                fprintf(stderr, "ravelin-engine: stats path must not be empty\n");
+                return -1;
+            }
+            g_config.stats_path = optarg;
             break;
         case 'm':
             if (parse_int_arg(optarg, 1, 1000000, "max-queue-len",
@@ -387,6 +446,7 @@ int main(int argc, char **argv) {
 
     g_config.rules_path = RAVELIN_RULES_FILE;
     g_config.alerts_path = RAVELIN_ALERTS_FILE;
+    g_config.stats_path = NULL;
     g_config.queue_num = RAVELIN_QUEUE_NUM;
     g_config.max_queue_len = 4096;
 
@@ -428,6 +488,7 @@ int main(int argc, char **argv) {
     }
 
     g_rules = load_rules_or_empty();
+    flush_stats(true);
 
     while (!g_stop) {
         struct pollfd pfd;
@@ -437,6 +498,7 @@ int main(int argc, char **argv) {
             g_reload = 0;
             do_reload();
         }
+        flush_stats(false);
         pfd.fd = nfq_fd(h);
         pfd.events = POLLIN;
         pfd.revents = 0;
@@ -467,6 +529,7 @@ int main(int argc, char **argv) {
         nfq_handle_packet(h, (char *)buf, (int)n);
     }
 
+    flush_stats(true);
     nfq_destroy_queue(qh);
     nfq_close(h);
     rules_free(g_rules);

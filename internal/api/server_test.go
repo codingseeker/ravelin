@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -28,6 +29,7 @@ type stubSupervisor struct {
 	nftPath          string
 	reloadCalls      int
 	restartCalls     int
+	metrics          Metrics
 }
 
 func (s *stubSupervisor) EngineState() State      { return s.engine }
@@ -37,6 +39,7 @@ func (s *stubSupervisor) EngineEnabled() bool     { return s.engineEnabled }
 func (s *stubSupervisor) HoneypotEnabled() bool   { return s.honeypotEnabled }
 func (s *stubSupervisor) AutoblockEnabled() bool  { return s.autoblockEnabled }
 func (s *stubSupervisor) NftPath() string         { return s.nftPath }
+func (s *stubSupervisor) Metrics() Metrics        { return s.metrics }
 func (s *stubSupervisor) Validate() (string, error) {
 	return s.validateOut, s.validateErr
 }
@@ -316,5 +319,68 @@ func TestUnixDomainSocketControlsPermissionsAndServesRequests(t *testing.T) {
 	}
 	if _, err := os.Stat(sockPath); !os.IsNotExist(err) {
 		t.Fatalf("expected unix socket to be removed on Close, got err=%v", err)
+	}
+}
+
+func TestMetricsEndpointJSONAndPrometheus(t *testing.T) {
+	sup := &stubSupervisor{
+		metrics: Metrics{
+			PacketsInspected:    420,
+			AlertsEmitted:       15,
+			Drops:               7,
+			ActiveDenylistCount: 3,
+			ChildRestarts: ChildRestarts{
+				Engine:    1,
+				Honeypot:  2,
+				Autoblock: 0,
+				Total:     3,
+			},
+		},
+	}
+	srv := &Server{address: DefaultAddress, supervisor: sup}
+	handler := srv.hostGuard(srv.routes())
+
+	reqJSON := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	reqJSON.Host = DefaultAddress
+	recJSON := httptest.NewRecorder()
+	handler.ServeHTTP(recJSON, reqJSON)
+	if recJSON.Code != http.StatusOK {
+		t.Fatalf("GET /metrics expected 200, got %d", recJSON.Code)
+	}
+	var got Metrics
+	if err := json.Unmarshal(recJSON.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode metrics JSON: %v", err)
+	}
+	if got.PacketsInspected != 420 || got.AlertsEmitted != 15 || got.Drops != 7 ||
+		got.ActiveDenylistCount != 3 || got.ChildRestarts.Total != 3 {
+		t.Fatalf("unexpected metrics payload: %+v", got)
+	}
+
+	reqProm := httptest.NewRequest(http.MethodGet, "/metrics?format=prometheus", nil)
+	reqProm.Host = DefaultAddress
+	recProm := httptest.NewRecorder()
+	handler.ServeHTTP(recProm, reqProm)
+	if recProm.Code != http.StatusOK {
+		t.Fatalf("GET /metrics?format=prometheus expected 200, got %d", recProm.Code)
+	}
+	body := recProm.Body.String()
+	for _, want := range []string{
+		"ravelin_packets_inspected_total 420",
+		"ravelin_alerts_emitted_total 15",
+		"ravelin_packets_dropped_total 7",
+		"ravelin_denylist_active_entries 3",
+		`ravelin_child_restarts_total{child="honeypot"} 2`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("prometheus output missing %q:\n%s", want, body)
+		}
+	}
+
+	reqMethod := httptest.NewRequest(http.MethodPost, "/metrics", nil)
+	reqMethod.Host = DefaultAddress
+	recMethod := httptest.NewRecorder()
+	handler.ServeHTTP(recMethod, reqMethod)
+	if recMethod.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /metrics expected 405, got %d", recMethod.Code)
 	}
 }

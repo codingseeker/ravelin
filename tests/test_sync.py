@@ -9,9 +9,9 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
 
-from snorpy import nft
+from snorpy import cli, nft
 from snorpy.errors import ValidationError
-from snorpy.sync import ApplyOptions, apply, build_target, report_validation_error
+from snorpy.sync import ApplyOptions, apply, build_target, diff, report_validation_error
 
 FAKE_NFT = """\
 #!/usr/bin/env python3
@@ -20,6 +20,7 @@ import os
 import sys
 
 STATE = {state!r}
+LOG = {log!r}
 
 def load():
     try:
@@ -28,11 +29,41 @@ def load():
     except OSError:
         return None
 
-def save(commands):
-    entries = []
+def apply_commands(commands):
+    with open(LOG, "a", encoding="utf-8") as log_handle:
+        log_handle.write(json.dumps(commands) + "\\n")
+    doc = load() or {{"nftables": []}}
+    entries = list(doc.get("nftables", []))
     for command in commands:
+        if "delete" in command:
+            delete = command["delete"]
+            if "table" in delete:
+                entries = []
+            elif "element" in delete:
+                info = delete["element"]
+                name = info.get("name")
+                to_del = set(info.get("elem") or [])
+                for item in entries:
+                    named = item.get("set")
+                    if isinstance(named, dict) and named.get("name") == name:
+                        existing = list(named.get("elem") or [])
+                        named["elem"] = [e for e in existing if e not in to_del]
+            continue
         add = command.get("add")
         if not isinstance(add, dict):
+            continue
+        if "element" in add:
+            info = add["element"]
+            name = info.get("name")
+            to_add = list(info.get("elem") or [])
+            for item in entries:
+                named = item.get("set")
+                if isinstance(named, dict) and named.get("name") == name:
+                    existing = list(named.get("elem") or [])
+                    for elem in to_add:
+                        if elem not in existing:
+                            existing.append(elem)
+                    named["elem"] = existing
             continue
         for key, value in add.items():
             if isinstance(value, dict):
@@ -54,7 +85,7 @@ if args[:2] == ["-j", "list"]:
     sys.exit(0)
 if args == ["-j", "-f", "-"]:
     payload = json.load(sys.stdin)
-    save(payload.get("nftables", []))
+    apply_commands(payload.get("nftables", []))
     sys.exit(0)
 sys.stderr.write("unexpected arguments: %s\\n" % " ".join(args))
 sys.exit(2)
@@ -91,16 +122,34 @@ class ApplyTests(unittest.TestCase):
         self.directory = pathlib.Path(self.tmp.name)
         self.policy = self.directory / "policy.yaml"
         self.state = self.directory / "state.json"
+        self.batch_log = self.directory / "batches.jsonl"
         self.write_policy()
         self.nft = self.directory / "nft"
         self.nft.write_text(
-            FAKE_NFT.format(state=str(self.state)), encoding="utf-8")
+            FAKE_NFT.format(state=str(self.state), log=str(self.batch_log)),
+            encoding="utf-8")
         self.nft.chmod(0o755)
 
-    def write_policy(self, tcp="[22]"):
+    def write_policy(self, tcp="[22]", autoblock=False, rules=None):
         text = POLICY.format(dir=self.directory)
         text = text.replace("inbound_tcp: [22]", f"inbound_tcp: {tcp}")
+        if autoblock:
+            text = text.replace(
+                "autoblock:\n  enabled: false",
+                "autoblock:\n  enabled: true",
+            )
+        if rules is not None:
+            text += f"rules: {json.dumps(rules)}\n"
         self.policy.write_text(text, encoding="utf-8")
+
+    def batches(self):
+        if not self.batch_log.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in self.batch_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
 
     def options(self, **overrides):
         values = {
@@ -181,6 +230,86 @@ class ApplyTests(unittest.TestCase):
         report = apply(self.options())
         self.assertEqual(report["status"], "ok")
         self.assertEqual(report["reason"], "kernel_drift")
+
+    def test_denylist_changes_use_incremental_set_updates(self):
+        self.write_policy(autoblock=True)
+        first = apply(self.options())
+        self.assertEqual(first["status"], "ok")
+        self.assertEqual(first["reason"], "table_missing")
+
+        denylist_path = self.directory / "run/denylist.json"
+        denylist_path.write_text(json.dumps({
+            "version": 2,
+            "entries": [
+                {"ip": "203.0.113.10", "expires": 4000000000},
+                {"ip": "2001:db8::10", "expires": 4000000000},
+            ],
+        }), encoding="utf-8")
+        second = apply(self.options())
+        self.assertEqual(second["status"], "ok")
+        self.assertEqual(second["reason"], "denylist_set_sync")
+        last_batch = self.batches()[-1]
+        self.assertFalse(any("delete" in cmd and "table" in cmd["delete"] for cmd in last_batch))
+        self.assertTrue(any("add" in cmd and "element" in cmd["add"] for cmd in last_batch))
+
+        # Remove one IP and add another incrementally.
+        denylist_path.write_text(json.dumps({
+            "version": 2,
+            "entries": [
+                {"ip": "203.0.113.11", "expires": 4000000000},
+                {"ip": "2001:db8::10", "expires": 4000000000},
+            ],
+        }), encoding="utf-8")
+        third = apply(self.options())
+        self.assertEqual(third["status"], "ok")
+        self.assertEqual(third["reason"], "denylist_set_sync")
+        last_batch = self.batches()[-1]
+        self.assertTrue(any("delete" in cmd and "element" in cmd["delete"] for cmd in last_batch))
+        self.assertTrue(any("add" in cmd and "element" in cmd["add"] for cmd in last_batch))
+
+        # Policy change falls back to full atomic replacement.
+        self.write_policy(tcp="[22, 443]", autoblock=True)
+        fourth = apply(self.options())
+        self.assertEqual(fourth["status"], "ok")
+        self.assertEqual(fourth["reason"], "kernel_drift")
+        last_batch = self.batches()[-1]
+        self.assertTrue(any("delete" in cmd and "table" in cmd["delete"] for cmd in last_batch))
+
+    def test_diff_previews_changes_without_mutating_kernel_or_files(self):
+        before = diff(self.options())
+        self.assertEqual(before["apply_mode"], "full_replace")
+        self.assertEqual(before["kernel_table"], "missing")
+        self.assertTrue(before["has_changes"])
+        self.assertFalse(self.state.exists())
+
+        apply(self.options())
+        unchanged = diff(self.options())
+        self.assertEqual(unchanged["apply_mode"], "none")
+        self.assertFalse(unchanged["has_changes"])
+
+        self.write_policy(autoblock=True, rules=[{"sid": 5001, "action": "alert"}])
+        apply(self.options())
+        denylist_path = self.directory / "run/denylist.json"
+        denylist_path.write_text(json.dumps({
+            "version": 2,
+            "entries": [{"ip": "203.0.113.55", "expires": 4000000000}],
+        }), encoding="utf-8")
+        set_diff = diff(self.options())
+        self.assertEqual(set_diff["apply_mode"], "incremental_set")
+        self.assertEqual(set_diff["denylist_sets"]["denylist_v4"]["add"], ["203.0.113.55"])
+
+        self.write_policy(tcp="[22, 443]", autoblock=True, rules=[
+            {"sid": 5001, "action": "drop"},
+            {"sid": 5002, "action": "alert"},
+        ])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = cli.main(["diff", "--policy", str(self.policy), "--nft", str(self.nft)])
+        self.assertEqual(rc, 0)
+        cli_report = json.loads(out.getvalue())
+        self.assertEqual(cli_report["apply_mode"], "full_replace")
+        self.assertEqual(cli_report["compiled_rules"]["added_sids"], [5002])
+        self.assertEqual(cli_report["compiled_rules"]["modified_sids"], [5001])
 
 
 class PanicRulesetTests(unittest.TestCase):

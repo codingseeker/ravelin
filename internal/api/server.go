@@ -38,6 +38,21 @@ type Health struct {
 	Autoblock        State  `json:"autoblock"`
 }
 
+type ChildRestarts struct {
+	Engine    int `json:"engine"`
+	Honeypot  int `json:"honeypot"`
+	Autoblock int `json:"autoblock"`
+	Total     int `json:"total"`
+}
+
+type Metrics struct {
+	PacketsInspected    uint64        `json:"packets_inspected"`
+	AlertsEmitted       uint64        `json:"alerts_emitted"`
+	Drops               uint64        `json:"drops"`
+	ActiveDenylistCount int           `json:"active_denylist_count"`
+	ChildRestarts       ChildRestarts `json:"child_restarts"`
+}
+
 type Supervisor interface {
 	EngineState() State
 	HoneypotState() State
@@ -49,6 +64,7 @@ type Supervisor interface {
 	Validate() (string, error)
 	RestartHoneypot() error
 	NftPath() string
+	Metrics() Metrics
 }
 
 type Config struct {
@@ -144,6 +160,7 @@ func NewWithConfig(cfg Config, supervisor Supervisor) (*Server, error) {
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/metrics", s.handleMetrics)
 	mux.HandleFunc("/policy/validate", s.handleValidate)
 	mux.Handle("/policy/reload", s.authGuard(http.HandlerFunc(s.handleReload)))
 	mux.Handle("/rules/reload", s.authGuard(http.HandlerFunc(s.handleReload)))
@@ -309,6 +326,46 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		AutoblockEnabled: autoblockEnabled,
 		Autoblock:        autoblock,
 	})
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	metrics := s.supervisor.Metrics()
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	accept := strings.ToLower(r.Header.Get("Accept"))
+	if format == "prometheus" || format == "prom" ||
+		(format == "" && strings.Contains(accept, "text/plain") && !strings.Contains(accept, "application/json")) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w,
+			"# TYPE ravelin_packets_inspected_total counter\n"+
+				"ravelin_packets_inspected_total %d\n"+
+				"# TYPE ravelin_alerts_emitted_total counter\n"+
+				"ravelin_alerts_emitted_total %d\n"+
+				"# TYPE ravelin_packets_dropped_total counter\n"+
+				"ravelin_packets_dropped_total %d\n"+
+				"# TYPE ravelin_denylist_active_entries gauge\n"+
+				"ravelin_denylist_active_entries %d\n"+
+				"# TYPE ravelin_child_restarts_total counter\n"+
+				"ravelin_child_restarts_total{child=\"engine\"} %d\n"+
+				"ravelin_child_restarts_total{child=\"honeypot\"} %d\n"+
+				"ravelin_child_restarts_total{child=\"autoblock\"} %d\n",
+			metrics.PacketsInspected,
+			metrics.AlertsEmitted,
+			metrics.Drops,
+			metrics.ActiveDenylistCount,
+			metrics.ChildRestarts.Engine,
+			metrics.ChildRestarts.Honeypot,
+			metrics.ChildRestarts.Autoblock,
+		)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(metrics)
 }
 
 func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {

@@ -217,3 +217,54 @@ func TestReconcileUpdatesRuntimeAndStopsRemovedChild(t *testing.T) {
 		t.Errorf("expected reconciled watchdog_seconds 15, got %d", got)
 	}
 }
+
+func TestManagerMetricsReadsStatsDenylistAndFallbackAlerts(t *testing.T) {
+	tmp := t.TempDir()
+	denylistPath := filepath.Join(tmp, "denylist.json")
+	alertsPath := filepath.Join(tmp, "alerts.jsonl")
+	statsPath := filepath.Join(tmp, "engine-stats.json")
+
+	if err := os.WriteFile(denylistPath, []byte(`{
+		"version": 2,
+		"entries": [
+			{"ip": "203.0.113.1", "expires": 4000000000},
+			{"ip": "203.0.113.2", "expires": 100},
+			{"ip": "203.0.113.3", "expires": 4000000000}
+		]
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(alertsPath, []byte(
+		"{\"event\":\"alert\",\"verdict\":\"ACCEPT\"}\n"+
+			"{\"event\":\"alert\",\"verdict\":\"DROP\"}\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runtimePath := writeRuntime(t, func(c *runtimeconfig.Runtime) {
+		c.Paths.RuntimeDir = tmp
+		c.Paths.Denylist = denylistPath
+		c.Paths.Alerts = alertsPath
+	})
+	manager, err := New("/etc/ravelin/policy.yaml", runtimePath, "/nonexistent/engine", tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Without engine-stats.json, Metrics falls back to scanning alerts.jsonl.
+	m1 := manager.Metrics()
+	if m1.AlertsEmitted != 2 || m1.Drops != 1 || m1.ActiveDenylistCount != 2 {
+		t.Fatalf("unexpected fallback metrics: %+v", m1)
+	}
+
+	// With engine-stats.json present, Metrics uses engine counters directly.
+	if err := os.WriteFile(statsPath, []byte(
+		`{"packets_inspected":123,"alerts_emitted":4,"packets_dropped":2}`+"\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m2 := manager.Metrics()
+	if m2.PacketsInspected != 123 || m2.AlertsEmitted != 4 || m2.Drops != 2 || m2.ActiveDenylistCount != 2 {
+		t.Fatalf("unexpected engine stats metrics: %+v", m2)
+	}
+}

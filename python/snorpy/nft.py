@@ -1,15 +1,18 @@
 import ipaddress
 import json
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .errors import NftError
 
 TABLE_FAMILY = "inet"
 TABLE_NAME = "ravelin"
+DENYLIST_V4_SET = "denylist_v4"
+DENYLIST_V6_SET = "denylist_v6"
 VOLATILE_FIELDS = {"handle", "packets", "bytes", "counter"}
 CHAIN_FIELDS = {"family", "table", "name", "type", "hook", "prio", "policy"}
 RULE_FIELDS = {"family", "table", "chain", "expr"}
+SET_FIELDS = {"family", "table", "name", "type", "elem"}
 PROTOCOL_NAMES = {
     "icmp": 1,
     "tcp": 6,
@@ -29,6 +32,7 @@ class Snapshot:
     chains: list
     rules: list
     raw: dict
+    sets: list = field(default_factory=list)
 
 
 def _add_rule(chain, expr):
@@ -74,6 +78,28 @@ def _address_drop(protocol, networks):
     ])
 
 
+def _named_set(name, addr_type, elems):
+    obj = {
+        "family": TABLE_FAMILY,
+        "table": TABLE_NAME,
+        "name": name,
+        "type": addr_type,
+    }
+    if elems:
+        obj["elem"] = sorted(
+            (_network_expr(value) for value in elems),
+            key=lambda item: json.dumps(item, sort_keys=True),
+        )
+    return {"add": {"set": obj}}
+
+
+def _named_set_drop(protocol, set_name):
+    return _add_rule("input", [
+        _match(_payload(protocol, "saddr"), f"@{set_name}"),
+        {"drop": None},
+    ])
+
+
 def _port_accept(protocol, ports):
     return _add_rule("input", [
         _match(_payload(protocol, "dport"), {"set": sorted(ports)}),
@@ -103,11 +129,13 @@ def honeypot_allow_ports(policy):
 
 def build_ruleset(policy, denylist=None):
     denylist = list(denylist or [])
-    ipv4_drop, ipv6_drop = _split_networks(
-        list(policy.inline_drop) + denylist)
+    ipv4_inline, ipv6_inline = _split_networks(list(policy.inline_drop))
+    ipv4_deny, ipv6_deny = _split_networks(denylist)
 
     commands = [
         {"add": {"table": {"family": TABLE_FAMILY, "name": TABLE_NAME}}},
+        _named_set(DENYLIST_V4_SET, "ipv4_addr", ipv4_deny),
+        _named_set(DENYLIST_V6_SET, "ipv6_addr", ipv6_deny),
         {"add": {"chain": {
             "family": TABLE_FAMILY,
             "table": TABLE_NAME,
@@ -154,10 +182,12 @@ def build_ruleset(policy, denylist=None):
             }},
         ]))
 
-    if ipv4_drop:
-        commands.append(_address_drop("ip", ipv4_drop))
-    if ipv6_drop:
-        commands.append(_address_drop("ip6", ipv6_drop))
+    if ipv4_inline:
+        commands.append(_address_drop("ip", ipv4_inline))
+    if ipv6_inline:
+        commands.append(_address_drop("ip6", ipv6_inline))
+    commands.append(_named_set_drop("ip", DENYLIST_V4_SET))
+    commands.append(_named_set_drop("ip6", DENYLIST_V6_SET))
 
     commands.append(_add_rule("input", [
         _match({"ct": {"key": "state"}}, {"set": ["established", "related"]}),
@@ -336,9 +366,24 @@ def _sort_key(value):
     return json.dumps(value, sort_keys=True, default=str)
 
 
+def _canonical_named_set(named_set):
+    clean = {key: named_set[key] for key in SET_FIELDS if key in named_set}
+    elems = clean.get("elem")
+    if elems is None:
+        normalized = []
+    elif isinstance(elems, list):
+        normalized = list(elems)
+    else:
+        normalized = [elems]
+    normalized.sort(key=_sort_key)
+    clean["elem"] = normalized
+    return clean
+
+
 def target_state(ruleset):
     chains = []
     rules = []
+    sets = []
     for command in ruleset.get("nftables", []):
         add = command.get("add")
         if not isinstance(add, dict):
@@ -350,10 +395,14 @@ def target_state(ruleset):
         rule = add.get("rule")
         if isinstance(rule, dict):
             rules.append(_canonical(rule))
-    return _state(chains, rules)
+            continue
+        named_set = add.get("set")
+        if isinstance(named_set, dict):
+            sets.append(_canonical(named_set))
+    return _state(chains, rules, sets)
 
 
-def _state(chains, rules):
+def _state(chains, rules, sets=None):
     clean_chains = []
     for chain in chains:
         clean_chains.append({
@@ -364,15 +413,55 @@ def _state(chains, rules):
         clean_rules.append({
             key: rule[key] for key in RULE_FIELDS if key in rule
         })
+    clean_sets = [_canonical_named_set(item) for item in (sets or [])]
     clean_chains.sort(key=lambda item: _sort_key(
         {"family": item.get("family"), "name": item.get("name")}))
     clean_rules.sort(key=lambda item: item.get("chain") or "")
-    return {"chains": clean_chains, "rules": clean_rules}
+    clean_sets.sort(key=lambda item: _sort_key(
+        {"family": item.get("family"), "name": item.get("name")}))
+    return {"chains": clean_chains, "rules": clean_rules, "sets": clean_sets}
+
+
+def structural_state(state):
+    """Return chains, rules, and set declarations without set elements."""
+    stripped_sets = []
+    for item in state.get("sets", []):
+        stripped_sets.append({
+            key: item[key] for key in ("family", "table", "name", "type")
+            if key in item
+        })
+    return {
+        "chains": state.get("chains", []),
+        "rules": state.get("rules", []),
+        "sets": stripped_sets,
+    }
+
+
+def denylist_set_delta(current_state, target):
+    """Compute per-set add/delete element lists for denylist sets."""
+    current_by_name = {
+        item.get("name"): item.get("elem", [])
+        for item in current_state.get("sets", [])
+    }
+    target_by_name = {
+        item.get("name"): item.get("elem", [])
+        for item in target.get("sets", [])
+    }
+    delta = {}
+    for set_name in (DENYLIST_V4_SET, DENYLIST_V6_SET):
+        cur_map = {_sort_key(item): item for item in current_by_name.get(set_name, [])}
+        tgt_map = {_sort_key(item): item for item in target_by_name.get(set_name, [])}
+        to_add = [tgt_map[k] for k in sorted(set(tgt_map) - set(cur_map))]
+        to_del = [cur_map[k] for k in sorted(set(cur_map) - set(tgt_map))]
+        if to_add or to_del:
+            delta[set_name] = {"add": to_add, "delete": to_del}
+    return delta
 
 
 def snapshot_from_json(doc):
     chains = []
     rules = []
+    sets = []
     for item in doc.get("nftables", []):
         chain = item.get("chain")
         if isinstance(chain, dict):
@@ -381,8 +470,12 @@ def snapshot_from_json(doc):
         rule = item.get("rule")
         if isinstance(rule, dict):
             rules.append(_canonical(rule))
-    state = _state(chains, rules)
-    return Snapshot(True, state["chains"], state["rules"], doc)
+            continue
+        named_set = item.get("set")
+        if isinstance(named_set, dict):
+            sets.append(_canonical(named_set))
+    state = _state(chains, rules, sets)
+    return Snapshot(True, state["chains"], state["rules"], doc, sets=state["sets"])
 
 
 def list_table(nft_path, family=TABLE_FAMILY, table=TABLE_NAME, timeout=5):
@@ -415,15 +508,7 @@ def list_table(nft_path, family=TABLE_FAMILY, table=TABLE_NAME, timeout=5):
     return snapshot_from_json(doc)
 
 
-def apply_batch(nft_path, ruleset, table_present, timeout=15):
-    commands = list(ruleset.get("nftables", []))
-    if table_present:
-        commands.insert(0, {
-            "delete": {"table": {
-                "family": TABLE_FAMILY,
-                "name": TABLE_NAME,
-            }}
-        })
+def _run_nft_batch(nft_path, commands, timeout=15):
     payload = json.dumps({"nftables": commands}, separators=(",", ":"))
     try:
         proc = subprocess.run(
@@ -439,6 +524,47 @@ def apply_batch(nft_path, ruleset, table_present, timeout=15):
     if proc.returncode != 0:
         reason = (proc.stderr or proc.stdout or "").strip()
         raise NftError(reason or f"nft exited with status {proc.returncode}")
+
+
+def apply_batch(nft_path, ruleset, table_present, timeout=15):
+    commands = list(ruleset.get("nftables", []))
+    if table_present:
+        commands.insert(0, {
+            "delete": {"table": {
+                "family": TABLE_FAMILY,
+                "name": TABLE_NAME,
+            }}
+        })
+    _run_nft_batch(nft_path, commands, timeout=timeout)
+
+
+def apply_set_delta(nft_path, delta, timeout=15):
+    """Apply incremental element additions/removals without flushing the table."""
+    commands = []
+    for set_name in sorted(delta):
+        changes = delta[set_name]
+        to_delete = changes.get("delete") or []
+        to_add = changes.get("add") or []
+        if to_delete:
+            commands.append({
+                "delete": {"element": {
+                    "family": TABLE_FAMILY,
+                    "table": TABLE_NAME,
+                    "name": set_name,
+                    "elem": to_delete,
+                }}
+            })
+        if to_add:
+            commands.append({
+                "add": {"element": {
+                    "family": TABLE_FAMILY,
+                    "table": TABLE_NAME,
+                    "name": set_name,
+                    "elem": to_add,
+                }}
+            })
+    if commands:
+        _run_nft_batch(nft_path, commands, timeout=timeout)
 
 
 def apply_panic(nft_path, snapshot=None, timeout=15):
